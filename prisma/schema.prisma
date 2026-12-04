@@ -1,0 +1,383 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+enum UserRole {
+  ADMIN
+  ECOM_ADMIN
+  VIEWER
+}
+
+enum BrandApprovalStatus {
+  APPROVED
+  SUGGESTED
+  MERGED
+}
+
+enum ChannelType {
+  MARKETPLACE
+  RETAIL
+  OWN_STORE
+  INTERNATIONAL
+  CASH_OTHER
+}
+
+enum LocationType {
+  OWN_WAREHOUSE
+  CHANNEL_DC
+  FBA_FBM
+}
+
+enum AttributeDataType {
+  TEXT
+  NUMBER
+  BOOLEAN
+  SELECT
+}
+
+model User {
+  id        String   @id @default(cuid())
+  email     String   @unique
+  name      String
+  role      UserRole @default(VIEWER)
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Brand {
+  id             String              @id @default(cuid())
+  name           String              @unique
+  aliases        String[]            @default([])
+  active         Boolean             @default(true)
+  approvalStatus BrandApprovalStatus @default(APPROVED)
+  mergedIntoId   String?
+  mergedInto     Brand?              @relation("BrandMerges", fields: [mergedIntoId], references: [id])
+  mergedFrom     Brand[]             @relation("BrandMerges")
+  products       Product[]
+  createdAt      DateTime            @default(now())
+  updatedAt      DateTime            @updatedAt
+}
+
+model Category {
+  id        String     @id @default(cuid())
+  name      String
+  parentId  String?
+  parent    Category?  @relation("CategoryTree", fields: [parentId], references: [id])
+  children  Category[] @relation("CategoryTree")
+  products  Product[]
+  createdAt DateTime   @default(now())
+  updatedAt DateTime   @updatedAt
+
+  @@unique([name, parentId])
+}
+
+model Channel {
+  id              String           @id @default(cuid())
+  code            String           @unique
+  name            String
+  type            ChannelType
+  idFieldName     String
+  commissionPct   Decimal          @db.Decimal(6, 2)
+  feeModel        Json
+  activeStatuses  String[]         @default(["Active", "Buyable"])
+  exportColumns   Json
+  active          Boolean          @default(true)
+  locations       Location[]
+  listings        ChannelListing[]
+  salesOrders     SalesOrder[]
+  monthlySales    MonthlySales[]
+  pricingScenarios PricingScenario[]
+  budgets         Budget[]
+  importTemplates ImportTemplate[]
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+}
+
+model Location {
+  id              String           @id @default(cuid())
+  code            String           @unique
+  name            String
+  type            LocationType
+  parentChannelId String?
+  parentChannel   Channel?         @relation(fields: [parentChannelId], references: [id])
+  active          Boolean          @default(true)
+  stockSnapshots  StockSnapshot[]
+  replenishments  Replenishment[]
+  fulfilledOrders SalesOrder[]     @relation("FulfilmentLocation")
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+}
+
+model AppSetting {
+  id                   String   @id @default(cuid())
+  key                  String   @unique @default("default")
+  currency             String   @default("ZAR")
+  timezone             String   @default("Africa/Johannesburg")
+  fiscalYearStartMonth Int      @default(8)
+  vatRate              Decimal  @default(0.15) @db.Decimal(5, 4)
+  targetCoverDays      Int      @default(30)
+  replenishTriggerDays Int      @default(14)
+  hardCoverCapDays     Int      @default(35)
+  salesWindowDays      Int      @default(30)
+  lowCoverAlertDays    Int      @default(7)
+  marginWarningPct     Decimal  @default(15.00) @db.Decimal(5, 2)
+  excludedSaleStatuses String[] @default(["Cancelled", "Returned", "Refunded"])
+  updatedAt            DateTime @updatedAt
+}
+
+model AttributeDefinition {
+  id         String            @id @default(cuid())
+  key        String            @unique
+  label      String
+  dataType   AttributeDataType
+  options    Json?
+  categoryId String?
+  required   Boolean           @default(false)
+  createdAt  DateTime          @default(now())
+  updatedAt  DateTime          @updatedAt
+}
+
+model Product {
+  stdCode          String            @id
+  title            String
+  brandId          String
+  brand            Brand             @relation(fields: [brandId], references: [id])
+  categoryId       String
+  category         Category          @relation(fields: [categoryId], references: [id])
+  status           String            @default("Active")
+  cost             Decimal           @db.Decimal(12, 2)
+  rrpIncVat        Decimal           @db.Decimal(12, 2)
+  packSize         Int               @default(1)
+  barcode          String?
+  attributes       Json              @default("{}")
+  listings         ChannelListing[]
+  salesOrders      SalesOrder[]
+  monthlySales     MonthlySales[]
+  stockSnapshots   StockSnapshot[]
+  replenishments   Replenishment[]
+  bundleComponents BundleComponent[] @relation("BundleParent")
+  partOfBundles    BundleComponent[] @relation("BundleChild")
+  returns          Return[]
+  pricingScenarios PricingScenario[]
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+}
+
+model ChannelListing {
+  id             String          @id @default(cuid())
+  productId      String
+  product        Product         @relation(fields: [productId], references: [stdCode])
+  channelId      String
+  channel        Channel         @relation(fields: [channelId], references: [id])
+  channelSku     String
+  externalId     String?
+  status         String
+  sellingPrice   Decimal         @db.Decimal(12, 2)
+  rrp            Decimal?        @db.Decimal(12, 2)
+  leadTimeDays   Int             @default(3)
+  listingQuality Int?
+  disabledReason String?
+  promotionItems PromotionItem[]
+  updatedAt      DateTime        @updatedAt
+
+  @@unique([channelId, channelSku])
+  @@index([channelId, externalId])
+}
+
+model SalesOrder {
+  id                   String    @id @default(cuid())
+  orderId              String
+  orderDate            DateTime
+  channelId            String
+  channel              Channel   @relation(fields: [channelId], references: [id])
+  productId            String
+  product              Product   @relation(fields: [productId], references: [stdCode])
+  customer             String?
+  qty                  Int
+  grossSales           Decimal   @db.Decimal(12, 2)
+  promoName            String?
+  fees                 Json      @default("{}")
+  netSales             Decimal   @db.Decimal(12, 2)
+  saleStatus           String
+  fulfilmentLocationId String?
+  fulfilmentLocation   Location? @relation("FulfilmentLocation", fields: [fulfilmentLocationId], references: [id])
+  customerLocationId   String?
+  createdAt            DateTime  @default(now())
+
+  @@unique([orderId, productId, channelId])
+  @@index([orderDate, channelId])
+}
+
+model MonthlySales {
+  id        String   @id @default(cuid())
+  productId String
+  product   Product  @relation(fields: [productId], references: [stdCode])
+  channelId String
+  channel   Channel  @relation(fields: [channelId], references: [id])
+  month     String
+  units     Int
+  revenue   Decimal  @db.Decimal(14, 2)
+  updatedAt DateTime @updatedAt
+
+  @@unique([productId, channelId, month])
+  @@index([month, channelId])
+}
+
+model StockSnapshot {
+  id           String   @id @default(cuid())
+  productId    String
+  product      Product  @relation(fields: [productId], references: [stdCode])
+  locationId   String
+  location     Location @relation(fields: [locationId], references: [id])
+  onHand       Int
+  committed    Int      @default(0)
+  onOrder      Int      @default(0)
+  inbound      Int      @default(0)
+  snapshotDate DateTime
+
+  @@unique([productId, locationId, snapshotDate])
+}
+
+model Replenishment {
+  id              String   @id @default(cuid())
+  productId       String
+  product         Product  @relation(fields: [productId], references: [stdCode])
+  locationId      String
+  location        Location @relation(fields: [locationId], references: [id])
+  daysCover       Decimal? @db.Decimal(8, 2)
+  stockAtLocation Int
+  stockOnWay      Int
+  qtySending      Int      @default(0)
+  blocked         Boolean  @default(false)
+  qtyLimit        Int?
+  blockReason     String?
+  runDate         DateTime
+  suggestedQty    Int
+  approvedQty     Int?
+
+  @@index([runDate, locationId])
+}
+
+model BundleComponent {
+  id                 String  @id @default(cuid())
+  bundleProductId    String
+  bundleProduct      Product @relation("BundleParent", fields: [bundleProductId], references: [stdCode])
+  componentProductId String
+  componentProduct   Product @relation("BundleChild", fields: [componentProductId], references: [stdCode])
+  qty                Int
+
+  @@unique([bundleProductId, componentProductId])
+}
+
+model Return {
+  rrn               String   @id
+  orderId           String
+  requestDate       DateTime
+  productId         String
+  product           Product  @relation(fields: [productId], references: [stdCode])
+  reason            String
+  status            String
+  qtyRequested      Int
+  qtyAccepted       Int      @default(0)
+  description       String?
+  investigationNote String?
+  createdAt         DateTime @default(now())
+}
+
+model Promotion {
+  id        String          @id @default(cuid())
+  name      String
+  channelId String
+  startDate DateTime
+  endDate   DateTime
+  status    String          @default("Draft")
+  items     PromotionItem[]
+  createdAt DateTime        @default(now())
+}
+
+model PromotionItem {
+  id               String         @id @default(cuid())
+  promotionId      String
+  promotion        Promotion      @relation(fields: [promotionId], references: [id], onDelete: Cascade)
+  channelProductId String
+  channelListing   ChannelListing @relation(fields: [channelProductId], references: [id])
+  promoPrice       Decimal        @db.Decimal(12, 2)
+  qty              Int
+  flags            Json           @default("[]")
+  potentialRevenue Decimal        @db.Decimal(14, 2)
+  validationResult Json
+}
+
+model PricingScenario {
+  id            String   @id @default(cuid())
+  productId     String
+  product       Product  @relation(fields: [productId], references: [stdCode])
+  channelId     String
+  channel       Channel  @relation(fields: [channelId], references: [id])
+  scenarioName  String
+  price         Decimal  @db.Decimal(12, 2)
+  vatRate       Decimal  @db.Decimal(5, 4)
+  commissionPct Decimal  @db.Decimal(6, 2)
+  cost          Decimal  @db.Decimal(12, 2)
+  netMargin     Decimal  @db.Decimal(6, 2)
+  updatedAt     DateTime @updatedAt
+
+  @@unique([productId, channelId, scenarioName])
+}
+
+model Budget {
+  id            String   @id @default(cuid())
+  ownerOrUnit   String
+  channelId     String
+  channel       Channel  @relation(fields: [channelId], references: [id])
+  fiscalYear    Int
+  quarter       String
+  targetRevenue Decimal  @db.Decimal(14, 2)
+  targetProfit  Decimal  @db.Decimal(14, 2)
+  gpPct         Decimal  @db.Decimal(6, 2)
+  updatedAt     DateTime @updatedAt
+
+  @@unique([ownerOrUnit, channelId, fiscalYear, quarter])
+}
+
+model CostPrice {
+  itemNo       String   @id
+  description  String
+  averagePrice Decimal  @db.Decimal(12, 2)
+  updatedAt    DateTime @updatedAt
+}
+
+model ImportTemplate {
+  id            String      @id @default(cuid())
+  name          String      @unique
+  sourceType    String
+  channelId     String?
+  channel       Channel?    @relation(fields: [channelId], references: [id])
+  columnMapping Json
+  headerRow     Int         @default(1)
+  notes         String?
+  runs          ImportRun[]
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+}
+
+model ImportRun {
+  id           String          @id @default(cuid())
+  templateId   String?
+  template     ImportTemplate? @relation(fields: [templateId], references: [id])
+  type         String
+  filename     String
+  rowsRead     Int
+  rowsOk       Int
+  rowsRejected Int
+  errors       Json            @default("[]")
+  dryRun       Boolean         @default(false)
+  createdAt    DateTime        @default(now())
+}

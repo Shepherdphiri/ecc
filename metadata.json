@@ -1,0 +1,6 @@
+{
+  "name": "Ecom Command Centre",
+  "description": "Operations command centre for South African e-commerce suppliers: multi-channel sales analytics, stock cover, replenishment planning, and template-driven data imports.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
