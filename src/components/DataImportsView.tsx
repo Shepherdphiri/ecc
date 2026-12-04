@@ -8,35 +8,54 @@ import {
   Play,
   Plus,
   Save,
+  SlidersHorizontal,
+  Sparkles,
   Upload,
 } from 'lucide-react';
 import { useWorkspace } from '../lib/store';
 import {
+  COST_FIELDS,
   CostImportResult,
   ImportErrorRow,
   ImporterDryRunResult,
   MARKETPLACE_SALES_FIELDS,
   ParsedSheetData,
+  RETURNS_FIELDS,
   ReturnsImportResult,
+  SOH_FIELDS,
   SohImportResult,
-  autoGuessMapping,
+  autoGuessModuleMapping,
   buildBlankCsvTemplate,
+  detectImportModule,
   extractHeaders,
   parseSpreadsheetFile,
   runCostHistoryImport,
   runMarketplaceSalesImport,
   runReturnsImport,
   runSohImport,
+  selectSheetFromParsed,
 } from '../lib/importer';
 import { formatZar } from '../lib/business-rules';
 import { exportRowsToCsv, exportRowsToXlsx } from '../lib/export';
-import { ImportRun, isReadOnlyRole } from '../lib/types';
+import { Channel, ImportRun, isReadOnlyRole } from '../lib/types';
 import { DataTable, DataTableColumnDef } from './DataTable';
 
 export type UploadModuleType = 'sales' | 'soh' | 'cost' | 'returns';
 
 interface DataImportsViewProps {
   initialModule?: UploadModuleType;
+}
+
+interface AutoCommitReport {
+  filename: string;
+  sheetName: string;
+  headerRow: number;
+  module: UploadModuleType;
+  rowsRead: number;
+  rowsOk: number;
+  rowsRejected: number;
+  errorRows: ImportErrorRow[];
+  detectedMapping: Record<string, string>;
 }
 
 export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule }) => {
@@ -56,6 +75,7 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
   const isReadOnly = isReadOnlyRole(currentRole);
 
   const [uploadModule, setUploadModule] = useState<UploadModuleType>(initialModule ?? 'soh');
+  const [autoProceed, setAutoProceed] = useState<boolean>(true);
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>(
     state.importTemplates[0]?.id ?? ''
   );
@@ -75,6 +95,8 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
   const [sohResult, setSohResult] = useState<SohImportResult | null>(null);
   const [costResult, setCostResult] = useState<CostImportResult | null>(null);
   const [returnsResult, setReturnsResult] = useState<ReturnsImportResult | null>(null);
+  const [lastAutoReport, setLastAutoReport] = useState<AutoCommitReport | null>(null);
+  const [showManualReview, setShowManualReview] = useState<boolean>(false);
 
   const [newTemplateName, setNewTemplateName] = useState<string>('');
   const [mappingTargets, setMappingTargets] = useState<Record<string, string>>({});
@@ -87,6 +109,8 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
       setSohResult(null);
       setCostResult(null);
       setReturnsResult(null);
+      setLastAutoReport(null);
+      setShowManualReview(false);
     }
   }, [initialModule]);
 
@@ -111,6 +135,19 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
     return extractHeaders(parsedFile.rawRows, headerRow);
   }, [parsedFile, headerRow]);
 
+  const moduleFieldDefs = useMemo(() => {
+    switch (uploadModule) {
+      case 'soh':
+        return SOH_FIELDS;
+      case 'cost':
+        return COST_FIELDS;
+      case 'returns':
+        return RETURNS_FIELDS;
+      case 'sales':
+        return MARKETPLACE_SALES_FIELDS;
+    }
+  }, [uploadModule]);
+
   const clearPreviews = () => {
     setSalesDryRun(null);
     setSohResult(null);
@@ -120,23 +157,275 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
 
   const handleModuleSwitch = (mod: UploadModuleType) => {
     setUploadModule(mod);
-    setParsedFile(null);
     clearPreviews();
+    if (parsedFile) {
+      const hdrs = extractHeaders(parsedFile.rawRows, headerRow);
+      setColumnMapping(autoGuessModuleMapping(mod, hdrs, mod === 'sales' ? activeTemplate : null));
+    }
+  };
+
+  const ensureSalesChannel = (filename: string): Channel => {
+    if (activeChannel) return activeChannel;
+    const baseName = filename.replace(/\.[^/.]+$/, '').replace(/[^a-zA-Z0-9 ]/g, ' ').trim();
+    const shortName = baseName.slice(0, 24) || 'Primary Channel';
+    const chId = `ch-${Date.now()}`;
+    const newCh: Channel = {
+      id: chId,
+      code: (shortName.replace(/[^A-Za-z0-9]/g, '').slice(0, 8) || 'MAIN').toUpperCase(),
+      name: shortName,
+      type: 'marketplace',
+      idFieldName: 'SKU',
+      commissionPct: 0,
+      feeModel: {
+        fulfilmentFeePerUnit: 0,
+        paymentGatewayPct: 0,
+        storageFeeMonthly: 0,
+        notes: 'Auto-created during file import',
+      },
+      activeStatuses: ['Active', 'Buyable'],
+      exportColumns: ['SKU', 'Title', 'Qty'],
+      active: true,
+    };
+    saveChannel(newCh);
+    setSelectedChannelId(chId);
+    return newCh;
+  };
+
+  const runDryRunForModule = (
+    mod: UploadModuleType,
+    parsed: ParsedSheetData,
+    hdrRow: number,
+    skipRows: number,
+    mapping: Record<string, string>,
+    channelOverride?: Channel
+  ) => {
+    if (mod === 'sales') {
+      const ch = channelOverride ?? activeChannel ?? ensureSalesChannel(parsed.filename);
+      const res = runMarketplaceSalesImport({
+        rawRows: parsed.rawRows,
+        headerRow: hdrRow,
+        skipDescriptionRows: skipRows,
+        columnMapping: mapping,
+        channel: ch,
+        brands: state.brands,
+        categories: state.categories,
+        products: state.products,
+        listings: state.listings,
+      });
+      return { mod, res, channel: ch } as const;
+    }
+    if (mod === 'soh') {
+      const res = runSohImport({
+        rawRows: parsed.rawRows,
+        headerRow: hdrRow,
+        skipDescriptionRows: skipRows,
+        columnMapping: mapping,
+        filename: parsed.filename,
+        products: state.products,
+        locations: state.locations,
+      });
+      return { mod, res } as const;
+    }
+    if (mod === 'cost') {
+      const res = runCostHistoryImport({
+        rawRows: parsed.rawRows,
+        headerRow: hdrRow,
+        skipDescriptionRows: skipRows,
+        columnMapping: mapping,
+        businessId: state.activeBusinessId,
+        filename: parsed.filename,
+        products: state.products,
+      });
+      return { mod, res } as const;
+    }
+    const res = runReturnsImport({
+      rawRows: parsed.rawRows,
+      headerRow: hdrRow,
+      skipDescriptionRows: skipRows,
+      columnMapping: mapping,
+      filename: parsed.filename,
+      products: state.products,
+      channels: state.channels,
+    });
+    return { mod, res } as const;
   };
 
   const handleFileLoad = async (file: File) => {
     try {
       const parsed = await parseSpreadsheetFile(file);
+      const detected = detectImportModule(parsed.headers, file.name);
+      let targetModule: UploadModuleType = uploadModule;
+
+      // Auto-switch module when filename/headers strongly indicate another module or current module yields 0
+      let guessed = autoGuessModuleMapping(
+        targetModule,
+        parsed.headers,
+        targetModule === 'sales' ? activeTemplate : null
+      );
+
+      if (autoProceed && detected.confidence === 'high' && detected.module !== targetModule) {
+        targetModule = detected.module;
+        setUploadModule(targetModule);
+        guessed = autoGuessModuleMapping(
+          targetModule,
+          parsed.headers,
+          targetModule === 'sales' ? activeTemplate : null
+        );
+      }
+
       setParsedFile(parsed);
       setHeaderRow(parsed.detectedHeaderRow);
       setSkipDescriptionRows(parsed.suggestedSkipDescriptionRows);
-      const guessed = autoGuessMapping(parsed.headers, activeTemplate);
       setColumnMapping(guessed);
       clearPreviews();
+      setLastAutoReport(null);
+
+      if (!autoProceed) {
+        setShowManualReview(true);
+        pushToast({
+          title: 'Spreadsheet parsed',
+          description: `${file.name} (${parsed.selectedSheet}, header row ${parsed.detectedHeaderRow})`,
+          variant: 'info',
+        });
+        return;
+      }
+
+      // Auto-detect and proceed immediately
+      const outcome = runDryRunForModule(
+        targetModule,
+        parsed,
+        parsed.detectedHeaderRow,
+        parsed.suggestedSkipDescriptionRows,
+        guessed
+      );
+
+      if (outcome.mod === 'soh') {
+        const res = outcome.res;
+        if (res.rowsOk > 0 && !isReadOnly) {
+          commitSohImport({
+            filename: parsed.filename,
+            snapshotDate: res.snapshotDate,
+            rowsRead: res.rowsRead,
+            rowsOk: res.rowsOk,
+            rowsRejected: res.rowsRejected,
+            productsToUpsert: res.productsToUpsert,
+            locationsToCreate: res.locationsToCreate,
+            snapshotPatches: res.snapshotPatches,
+          });
+          setLastAutoReport({
+            filename: parsed.filename,
+            sheetName: parsed.selectedSheet,
+            headerRow: parsed.detectedHeaderRow,
+            module: 'soh',
+            rowsRead: res.rowsRead,
+            rowsOk: res.rowsOk,
+            rowsRejected: res.rowsRejected,
+            errorRows: res.errorRows,
+            detectedMapping: res.detectedMapping,
+          });
+          setShowManualReview(false);
+          return;
+        }
+        setSohResult(res);
+        setShowManualReview(true);
+      } else if (outcome.mod === 'sales') {
+        const res = outcome.res;
+        if (res.rowsOk > 0 && !isReadOnly) {
+          commitSalesImport({
+            filename: parsed.filename,
+            templateId: selectedTemplateId || null,
+            channelId: outcome.channel.id,
+            rowsRead: res.rowsRead,
+            rowsOk: res.rowsOk,
+            rowsRejected: res.rowsRejected,
+            errors: res.warnings,
+            ordersToUpsert: res.ordersToUpsert,
+            productsToUpsert: res.productsToUpsert,
+            suggestedBrands: res.suggestedBrands,
+            detectedCategories: res.detectedCategories,
+            unmatchedIds: res.unmatchedIds,
+          });
+          setLastAutoReport({
+            filename: parsed.filename,
+            sheetName: parsed.selectedSheet,
+            headerRow: parsed.detectedHeaderRow,
+            module: 'sales',
+            rowsRead: res.rowsRead,
+            rowsOk: res.rowsOk,
+            rowsRejected: res.rowsRejected,
+            errorRows: res.previewRows
+              .filter((r) => !r.valid)
+              .map((r) => ({
+                rowNumber: r.rowNumber,
+                sku: r.channelSku,
+                field: 'Sales Order',
+                reason: r.notes.join('; '),
+              })),
+            detectedMapping: guessed,
+          });
+          setShowManualReview(false);
+          return;
+        }
+        setSalesDryRun(res);
+        setShowManualReview(true);
+      } else if (outcome.mod === 'cost') {
+        const res = outcome.res;
+        if (res.rowsOk > 0 && !isReadOnly) {
+          commitCostImport({
+            filename: parsed.filename,
+            rowsRead: res.rowsRead,
+            rowsOk: res.rowsOk,
+            rowsRejected: res.rowsRejected,
+            costRecords: res.costRecords,
+          });
+          setLastAutoReport({
+            filename: parsed.filename,
+            sheetName: parsed.selectedSheet,
+            headerRow: parsed.detectedHeaderRow,
+            module: 'cost',
+            rowsRead: res.rowsRead,
+            rowsOk: res.rowsOk,
+            rowsRejected: res.rowsRejected,
+            errorRows: res.errorRows,
+            detectedMapping: res.detectedMapping,
+          });
+          setShowManualReview(false);
+          return;
+        }
+        setCostResult(res);
+        setShowManualReview(true);
+      } else {
+        const res = outcome.res;
+        if (res.rowsOk > 0 && !isReadOnly) {
+          commitReturnsImport({
+            filename: parsed.filename,
+            rowsRead: res.rowsRead,
+            rowsOk: res.rowsOk,
+            rowsRejected: res.rowsRejected,
+            returnsToUpsert: res.returnsToUpsert,
+          });
+          setLastAutoReport({
+            filename: parsed.filename,
+            sheetName: parsed.selectedSheet,
+            headerRow: parsed.detectedHeaderRow,
+            module: 'returns',
+            rowsRead: res.rowsRead,
+            rowsOk: res.rowsOk,
+            rowsRejected: res.rowsRejected,
+            errorRows: res.errorRows,
+            detectedMapping: res.detectedMapping,
+          });
+          setShowManualReview(false);
+          return;
+        }
+        setReturnsResult(res);
+        setShowManualReview(true);
+      }
+
       pushToast({
-        title: 'Spreadsheet parsed',
-        description: `${file.name} (${parsed.rawRows.length} rows, header row ${parsed.detectedHeaderRow})`,
-        variant: 'info',
+        title: 'Column mapping review required',
+        description: `Detected 0 valid rows automatically in ${file.name}. Adjust columns below and re-validate.`,
+        variant: 'warning',
       });
     } catch (err) {
       pushToast({
@@ -183,33 +472,45 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
     setQuickChCode('');
   };
 
+  const handleSheetChange = (sheetName: string) => {
+    if (!parsedFile) return;
+    const switched = selectSheetFromParsed(parsedFile, sheetName);
+    setParsedFile(switched);
+    setHeaderRow(switched.detectedHeaderRow);
+    setSkipDescriptionRows(switched.suggestedSkipDescriptionRows);
+    setColumnMapping(
+      autoGuessModuleMapping(
+        uploadModule,
+        switched.headers,
+        uploadModule === 'sales' ? activeTemplate : null
+      )
+    );
+    clearPreviews();
+  };
+
   const handleHeaderRowChange = (nextRow: number) => {
     setHeaderRow(nextRow);
     if (parsedFile) {
       const hdrs = extractHeaders(parsedFile.rawRows, nextRow);
-      setColumnMapping(autoGuessMapping(hdrs, activeTemplate));
+      setColumnMapping(
+        autoGuessModuleMapping(uploadModule, hdrs, uploadModule === 'sales' ? activeTemplate : null)
+      );
       clearPreviews();
     }
   };
 
   const handleDryRun = () => {
     if (!parsedFile) return;
+    clearPreviews();
 
     if (uploadModule === 'sales') {
-      if (!activeChannel) {
-        pushToast({
-          title: 'Sales channel required',
-          description: 'Create or select a sales channel before validating sales transactions.',
-          variant: 'warning',
-        });
-        return;
-      }
+      const ch = activeChannel ?? ensureSalesChannel(parsedFile.filename);
       const result = runMarketplaceSalesImport({
         rawRows: parsedFile.rawRows,
         headerRow,
         skipDescriptionRows,
         columnMapping,
-        channel: activeChannel,
+        channel: ch,
         brands: state.brands,
         categories: state.categories,
         products: state.products,
@@ -229,6 +530,8 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
         rawRows: parsedFile.rawRows,
         headerRow,
         skipDescriptionRows,
+        columnMapping,
+        filename: parsedFile.filename,
         products: state.products,
         locations: state.locations,
       });
@@ -246,6 +549,7 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
         rawRows: parsedFile.rawRows,
         headerRow,
         skipDescriptionRows,
+        columnMapping,
         businessId: state.activeBusinessId,
         filename: parsedFile.filename,
         products: state.products,
@@ -264,6 +568,8 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
         rawRows: parsedFile.rawRows,
         headerRow,
         skipDescriptionRows,
+        columnMapping,
+        filename: parsedFile.filename,
         products: state.products,
         channels: state.channels,
       });
@@ -279,11 +585,12 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
   const handleCommit = () => {
     if (!parsedFile) return;
 
-    if (uploadModule === 'sales' && salesDryRun && activeChannel) {
+    if (uploadModule === 'sales' && salesDryRun) {
+      const ch = activeChannel ?? ensureSalesChannel(parsedFile.filename);
       commitSalesImport({
         filename: parsedFile.filename,
         templateId: selectedTemplateId || null,
-        channelId: activeChannel.id,
+        channelId: ch.id,
         rowsRead: salesDryRun.rowsRead,
         rowsOk: salesDryRun.rowsOk,
         rowsRejected: salesDryRun.rowsRejected,
@@ -297,6 +604,7 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
     } else if (uploadModule === 'soh' && sohResult) {
       commitSohImport({
         filename: parsedFile.filename,
+        snapshotDate: sohResult.snapshotDate,
         rowsRead: sohResult.rowsRead,
         rowsOk: sohResult.rowsOk,
         rowsRejected: sohResult.rowsRejected,
@@ -323,6 +631,7 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
     }
 
     clearPreviews();
+    setShowManualReview(false);
     setParsedFile(null);
   };
 
@@ -443,24 +752,28 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
   ];
 
   const moduleMeta: Record<UploadModuleType, { title: string; fieldsHint: string; templateLabel: string }> = {
-    sales: {
-      title: 'Marketplace Sales Upload',
-      fieldsHint: 'Auto-detects columns across marketplaces, matches universal SKU, validates rows, and skips bad rows safely.',
-      templateLabel: 'Blank Sales CSV Template',
-    },
     soh: {
       title: 'SOH Master Inventory Upload',
-      fieldsHint: 'Required columns: SKU, Description, Stock On Hand, Warehouse, Location. Creates missing SKUs/locations & computes replenishment.',
+      fieldsHint:
+        'Flexibly detects SKU / Item No., Stock On Hand / In Stock, Description, Bar Code, List Price, and optional Warehouse / Location across any sheet.',
       templateLabel: 'Blank SOH CSV Template',
+    },
+    sales: {
+      title: 'Marketplace Sales Upload',
+      fieldsHint:
+        'Auto-detects sheets, header rows, and columns across marketplaces, matches universal SKU, validates rows, and proceeds automatically.',
+      templateLabel: 'Blank Sales CSV Template',
     },
     cost: {
       title: 'Supplier Cost History Upload',
-      fieldsHint: 'Required columns: SKU, Cost, Effective Date. Preserves historical pricing & updates current SKU cost.',
+      fieldsHint:
+        'Auto-detects SKU / Item No., Cost / Price, and optional Effective Date. Preserves historical pricing & updates SKU cost.',
       templateLabel: 'Blank Cost CSV Template',
     },
     returns: {
       title: 'Marketplace Returns Upload',
-      fieldsHint: 'Required columns: SKU, Reason, Quantity, Value, Marketplace, Date. Updates return rates & quality alerts.',
+      fieldsHint:
+        'Auto-detects SKU / Item No., Quantity, Reason, Value, Marketplace, and optional Date. Updates return rates & quality alerts.',
       templateLabel: 'Blank Returns CSV Template',
     },
   };
@@ -473,18 +786,31 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
             Universal Data Import Engine
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Row-level validation continues past rejected rows and produces an exportable Error Report without halting valid records.
+            Automatically detects sheets, header rows, and flexible column names across all files—validating and importing valid rows immediately.
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={handleDownloadTemplate}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 rounded-md hover:bg-blue-100 dark:hover:bg-blue-900/60 whitespace-nowrap shrink-0"
-        >
-          <FileSpreadsheet className="w-4 h-4" />
-          {moduleMeta[uploadModule].templateLabel}
-        </button>
+        <div className="flex flex-wrap items-center gap-3">
+          <label className="inline-flex items-center gap-2 px-3 py-2 text-xs font-medium bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={autoProceed}
+              onChange={(e) => setAutoProceed(e.target.checked)}
+              className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+            />
+            <Sparkles className="w-3.5 h-3.5 text-blue-600" />
+            <span>Auto-detect &amp; Proceed</span>
+          </label>
+
+          <button
+            type="button"
+            onClick={handleDownloadTemplate}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 rounded-md hover:bg-blue-100 dark:hover:bg-blue-900/60 whitespace-nowrap shrink-0"
+          >
+            <FileSpreadsheet className="w-4 h-4" />
+            {moduleMeta[uploadModule].templateLabel}
+          </button>
+        </div>
       </div>
 
       {/* 4 Upload Modules Switcher */}
@@ -525,16 +851,16 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
           {uploadModule === 'sales' && (
             <>
               {state.channels.length === 0 ? (
-                <div className="p-3 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-md space-y-2">
-                  <p className="text-xs text-amber-800 dark:text-amber-200 font-medium">
-                    No sales channels configured yet. Add one below before validating sales files:
+                <div className="p-3 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md space-y-2">
+                  <p className="text-xs text-slate-600 dark:text-slate-300">
+                    Optional: add a sales channel below, or drop a file and one will be created automatically.
                   </p>
                   <div className="flex flex-col gap-2">
                     <input
                       type="text"
                       value={quickChCode}
                       onChange={(e) => setQuickChCode(e.target.value)}
-                      placeholder="Channel code (e.g. TAKEALOT)"
+                      placeholder="Channel code"
                       className="px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded"
                     />
                     <input
@@ -601,8 +927,10 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
           <p className="text-sm font-semibold text-slate-900 dark:text-white">
             {parsedFile ? `Loaded: ${parsedFile.filename}` : `Drop XLSX or CSV file for ${moduleMeta[uploadModule].title}`}
           </p>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-md">
-            Preserves leading-zero SKUs, converts Excel dates, strips #N/A literals, validates row-by-row, and flags rejected rows separately.
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-lg">
+            {autoProceed
+              ? 'Auto-detect & Proceed is active: dropping a file detects the sheet, headers, and columns, and imports valid rows immediately.'
+              : 'Manual Review is active: you can inspect sheets and override column mappings before committing.'}
           </p>
           <input
             type="file"
@@ -617,20 +945,104 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
         </label>
       </div>
 
-      {/* Step 2: Header Detection & Dry-Run Trigger */}
-      {parsedFile && (
+      {/* Auto-Detected & Committed Banner */}
+      {lastAutoReport && !showManualReview && (
+        <div className="bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 rounded-lg p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
+              <div className="text-xs space-y-1">
+                <div className="font-semibold text-slate-900 dark:text-white">
+                  Auto-detected &amp; Imported: {lastAutoReport.filename} ({lastAutoReport.module.toUpperCase()})
+                </div>
+                <div className="text-slate-600 dark:text-slate-300">
+                  Sheet <span className="font-mono">{lastAutoReport.sheetName}</span> · Header Row{' '}
+                  <span className="font-mono">{lastAutoReport.headerRow}</span> · Imported{' '}
+                  <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-300">
+                    {lastAutoReport.rowsOk}
+                  </span>{' '}
+                  of <span className="font-mono">{lastAutoReport.rowsRead}</span> rows
+                  {lastAutoReport.rowsRejected > 0 && (
+                    <span className="text-red-600 dark:text-red-400 font-semibold">
+                      {' '}
+                      · {lastAutoReport.rowsRejected} skipped
+                    </span>
+                  )}
+                </div>
+                {Object.keys(lastAutoReport.detectedMapping).length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {Object.entries(lastAutoReport.detectedMapping).map(([target, source]) => (
+                      <span
+                        key={target}
+                        className="px-2 py-0.5 rounded bg-white/80 dark:bg-slate-900/80 border border-emerald-200 dark:border-emerald-800 text-[11px] font-mono text-slate-700 dark:text-slate-200"
+                      >
+                        {source} → {target}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {lastAutoReport.errorRows.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    exportRowsToCsv(`${lastAutoReport.module}_error_report`, lastAutoReport.errorRows)
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-800 rounded-md"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Download Skipped Rows ({lastAutoReport.errorRows.length})
+                </button>
+              )}
+              {parsedFile && (
+                <button
+                  type="button"
+                  onClick={() => setShowManualReview(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-50"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  Adjust Sheet / Mapping
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Step 2: Sheet Selection, Header Detection & Flexible Column Mapping */}
+      {parsedFile && showManualReview && (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-5 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-100 dark:border-slate-800 pb-4">
             <div>
               <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-                2. Header Detection & Validation
+                2. Sheet, Header Detection &amp; Column Mapping
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                File: {parsedFile.filename} · {parsedFile.rawRows.length} raw rows · Sheet: {parsedFile.selectedSheet}
+                File: {parsedFile.filename} · {parsedFile.rawRows.length} raw rows · Active Sheet: {parsedFile.selectedSheet}
               </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-3">
+              {parsedFile.sheetNames.length > 1 && (
+                <label className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300">
+                  Sheet:
+                  <select
+                    value={parsedFile.selectedSheet}
+                    onChange={(e) => handleSheetChange(e.target.value)}
+                    className="px-2 py-1 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded"
+                  >
+                    {parsedFile.sheetNames.map((name) => (
+                      <option key={name} value={name}>
+                        {name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+
               <label className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300">
                 Header Row:
                 <input
@@ -661,62 +1073,60 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
                 className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-md whitespace-nowrap"
               >
                 <Play className="w-3.5 h-3.5" />
-                Validate & Preview
+                Validate &amp; Preview
               </button>
             </div>
           </div>
 
-          {uploadModule === 'sales' && (
-            <>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                {MARKETPLACE_SALES_FIELDS.map((field) => (
-                  <div key={field.key} className="flex flex-col gap-1">
-                    <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                      {field.label}
-                      {field.required && <span className="text-red-500 ml-0.5">*</span>}
-                    </label>
-                    <select
-                      value={columnMapping[field.key] ?? ''}
-                      onChange={(e) =>
-                        setColumnMapping((prev) => ({
-                          ...prev,
-                          [field.key]: e.target.value,
-                        }))
-                      }
-                      className="px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md"
-                    >
-                      <option value="">-- Not Mapped --</option>
-                      {currentHeaders.map((hdr) => (
-                        <option key={hdr} value={hdr}>
-                          {hdr}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                ))}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            {moduleFieldDefs.map((field) => (
+              <div key={field.key} className="flex flex-col gap-1">
+                <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {field.label}
+                  {field.required && <span className="text-red-500 ml-0.5">*</span>}
+                </label>
+                <select
+                  value={columnMapping[field.key] ?? ''}
+                  onChange={(e) =>
+                    setColumnMapping((prev) => ({
+                      ...prev,
+                      [field.key]: e.target.value,
+                    }))
+                  }
+                  className="px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md"
+                >
+                  <option value="">-- Not Mapped --</option>
+                  {currentHeaders.map((hdr) => (
+                    <option key={hdr} value={hdr}>
+                      {hdr}
+                    </option>
+                  ))}
+                </select>
               </div>
+            ))}
+          </div>
 
-              <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    value={newTemplateName}
-                    onChange={(e) => setNewTemplateName(e.target.value)}
-                    placeholder="Save mapping as new template..."
-                    className="px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md w-64"
-                  />
-                  <button
-                    type="button"
-                    disabled={isReadOnly || !newTemplateName.trim()}
-                    onClick={handleSaveTemplate}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-md disabled:opacity-50"
-                  >
-                    <Save className="w-3.5 h-3.5" />
-                    Save Template
-                  </button>
-                </div>
+          {uploadModule === 'sales' && (
+            <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={newTemplateName}
+                  onChange={(e) => setNewTemplateName(e.target.value)}
+                  placeholder="Save mapping as new template..."
+                  className="px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md w-64"
+                />
+                <button
+                  type="button"
+                  disabled={isReadOnly || !newTemplateName.trim()}
+                  onClick={handleSaveTemplate}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-md disabled:opacity-50"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  Save Template
+                </button>
               </div>
-            </>
+            </div>
           )}
         </div>
       )}
@@ -727,7 +1137,7 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
               <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-                3. Validation Summary & Error Report
+                3. Validation Summary &amp; Error Report
               </h3>
               <div className="flex flex-wrap items-center gap-3 text-xs mt-1">
                 <span className="font-mono tabular-nums text-slate-700 dark:text-slate-300">
@@ -735,7 +1145,7 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
                 </span>
                 <span aria-hidden="true">·</span>
                 <span className="font-mono tabular-nums text-emerald-600 dark:text-emerald-400 font-semibold">
-                  Rows Imported (Valid): {activeSummary.ok}
+                  Rows Valid: {activeSummary.ok}
                 </span>
                 <span aria-hidden="true">·</span>
                 <span className="font-mono tabular-nums text-red-600 dark:text-red-400 font-semibold">
@@ -806,7 +1216,7 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {salesDryRun.previewRows.map((r) => (
+                  {salesDryRun.previewRows.slice(0, 100).map((r) => (
                     <tr key={r.rowNumber}>
                       <td className="px-3 py-2 font-mono tabular-nums">{r.rowNumber}</td>
                       <td className="px-3 py-2 font-mono">{r.orderId}</td>
@@ -836,21 +1246,25 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
                 <thead className="bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700">
                   <tr>
                     <th className="px-3 py-2 font-semibold">Row</th>
-                    <th className="px-3 py-2 font-semibold">SKU</th>
+                    <th className="px-3 py-2 font-semibold">SKU / Item No.</th>
                     <th className="px-3 py-2 font-semibold">Description</th>
-                    <th className="px-3 py-2 font-semibold">Warehouse</th>
+                    <th className="px-3 py-2 font-semibold">Bar Code</th>
+                    <th className="px-3 py-2 font-semibold text-right">List Price</th>
                     <th className="px-3 py-2 font-semibold">Location</th>
-                    <th className="px-3 py-2 font-semibold text-right">SOH</th>
+                    <th className="px-3 py-2 font-semibold text-right">In Stock</th>
                     <th className="px-3 py-2 font-semibold">Result</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {sohResult.previewRows.map((r) => (
+                  {sohResult.previewRows.slice(0, 100).map((r) => (
                     <tr key={r.rowNumber}>
                       <td className="px-3 py-2 font-mono">{r.rowNumber}</td>
                       <td className="px-3 py-2 font-mono font-semibold">{r.sku}</td>
                       <td className="px-3 py-2">{r.description}</td>
-                      <td className="px-3 py-2 font-mono">{r.warehouse}</td>
+                      <td className="px-3 py-2 font-mono">{r.barcode ?? '—'}</td>
+                      <td className="px-3 py-2 font-mono text-right tabular-nums">
+                        {r.listPrice !== null ? formatZar(r.listPrice, { decimals: 2 }) : '—'}
+                      </td>
                       <td className="px-3 py-2 font-mono">{r.location}</td>
                       <td className="px-3 py-2 font-mono text-right tabular-nums">{r.stockOnHand}</td>
                       <td className={`px-3 py-2 ${r.valid ? 'text-emerald-600' : 'text-red-600'}`}>
@@ -874,7 +1288,7 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {costResult.costRecords.map((c) => (
+                  {costResult.costRecords.slice(0, 100).map((c) => (
                     <tr key={c.id}>
                       <td className="px-3 py-2 font-mono font-semibold">{c.sku}</td>
                       <td className="px-3 py-2 font-mono text-right tabular-nums">
@@ -901,7 +1315,7 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {returnsResult.returnsToUpsert.map((r) => (
+                  {returnsResult.returnsToUpsert.slice(0, 100).map((r) => (
                     <tr key={r.rrn}>
                       <td className="px-3 py-2 font-mono">{r.rrn}</td>
                       <td className="px-3 py-2 font-mono font-semibold">{r.productId}</td>

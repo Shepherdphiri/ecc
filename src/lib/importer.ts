@@ -15,10 +15,13 @@ import {
 } from './types';
 import { calculateNetSales } from './business-rules';
 
+export type ImportModuleKey = 'sales' | 'soh' | 'cost' | 'returns';
+
 export interface ParsedSheetData {
   filename: string;
   sheetNames: string[];
   selectedSheet: string;
+  sheetRowsByName: Record<string, unknown[][]>;
   rawRows: unknown[][];
   detectedHeaderRow: number; // 1-indexed
   headers: string[];
@@ -27,10 +30,10 @@ export interface ParsedSheetData {
 
 export const MARKETPLACE_SALES_FIELDS = [
   { key: 'orderDate', label: 'Order Date', required: true },
-  { key: 'saleStatus', label: 'Sale Status', required: true },
-  { key: 'orderId', label: 'Order ID', required: true },
+  { key: 'saleStatus', label: 'Sale Status', required: false },
+  { key: 'orderId', label: 'Order ID', required: false },
   { key: 'productTitle', label: 'Product Title', required: false },
-  { key: 'channelSku', label: 'Channel SKU / Std Code', required: true },
+  { key: 'channelSku', label: 'Channel SKU / Item No.', required: true },
   { key: 'externalId', label: 'Channel ID (TSIN / ASIN / Offer)', required: false },
   { key: 'brandName', label: 'Brand Name', required: false },
   { key: 'categoryName', label: 'Category', required: false },
@@ -43,6 +46,32 @@ export const MARKETPLACE_SALES_FIELDS = [
   { key: 'netSales', label: 'Net Sales', required: false },
   { key: 'promoName', label: 'Promotion Name', required: false },
   { key: 'stockOnHand', label: 'Stock Snapshot (Optional)', required: false },
+] as const;
+
+export const SOH_FIELDS = [
+  { key: 'sku', label: 'SKU / Item No.', required: true },
+  { key: 'stockOnHand', label: 'Stock On Hand / In Stock', required: true },
+  { key: 'description', label: 'Description / Title', required: false },
+  { key: 'barcode', label: 'Barcode / EAN / GTIN', required: false },
+  { key: 'listPrice', label: 'List Price / RRP', required: false },
+  { key: 'costPrice', label: 'Unit Cost (Optional)', required: false },
+  { key: 'warehouse', label: 'Warehouse (Optional)', required: false },
+  { key: 'location', label: 'Location / DC (Optional)', required: false },
+] as const;
+
+export const COST_FIELDS = [
+  { key: 'sku', label: 'SKU / Item No.', required: true },
+  { key: 'cost', label: 'Cost / Price', required: true },
+  { key: 'effectiveDate', label: 'Effective Date (Optional)', required: false },
+] as const;
+
+export const RETURNS_FIELDS = [
+  { key: 'sku', label: 'SKU / Item No.', required: true },
+  { key: 'qty', label: 'Quantity Returned', required: true },
+  { key: 'reason', label: 'Return Reason', required: false },
+  { key: 'value', label: 'Value / Amount', required: false },
+  { key: 'marketplace', label: 'Marketplace / Channel', required: false },
+  { key: 'date', label: 'Return Date (Optional)', required: false },
 ] as const;
 
 const NA_LITERALS = new Set(['#N/A', 'N/A', '#NA', 'NA', '#REF!', '#VALUE!', '#DIV/0!', '#NAME?']);
@@ -63,7 +92,6 @@ export function cleanCellString(val: unknown): { value: string | null; isNa: boo
 export function cleanSkuOrBarcode(val: unknown): { value: string | null; isNa: boolean } {
   const cleaned = cleanCellString(val);
   if (cleaned.isNa || cleaned.value === null) return cleaned;
-  // Remove accidental whitespace inside or around, keep leading zeros intact
   return { value: cleaned.value, isNa: false };
 }
 
@@ -91,7 +119,7 @@ export function cleanNumber(val: unknown): { value: number | null; isNa: boolean
 }
 
 /**
- * Converts Excel serial date (1900 date system), ISO string, or DD/MM/YYYY to YYYY-MM-DD.
+ * Converts Excel serial date (1900 date system), ISO string, DD/MM/YYYY, or DD.MM.YYYY to YYYY-MM-DD.
  */
 export function parseSpreadsheetDate(val: unknown): string | null {
   if (val === null || val === undefined) return null;
@@ -101,7 +129,6 @@ export function parseSpreadsheetDate(val: unknown): string | null {
   }
 
   if (typeof val === 'number' && val > 20000 && val < 90000) {
-    // Excel serial date epoch: 1899-12-30 UTC
     const utcMillis = Math.round((val - 25569) * 86400 * 1000);
     const d = new Date(utcMillis);
     if (!Number.isNaN(d.getTime())) {
@@ -112,7 +139,6 @@ export function parseSpreadsheetDate(val: unknown): string | null {
   const str = String(val).trim();
   if (!str || NA_LITERALS.has(str.toUpperCase())) return null;
 
-  // Numeric string representing Excel serial
   if (/^\d{5}(\.\d+)?$/.test(str)) {
     return parseSpreadsheetDate(Number(str));
   }
@@ -124,16 +150,41 @@ export function parseSpreadsheetDate(val: unknown): string | null {
     return `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
   }
 
-  // DD/MM/YYYY or DD-MM-YYYY (standard South African format)
-  const zaMatch = str.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})/);
+  // DD/MM/YYYY, DD-MM-YYYY, or DD.MM.YYYY (South African format)
+  const zaMatch = str.match(/^(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{4})/);
   if (zaMatch) {
     const [, d, m, y] = zaMatch;
-    return `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
+    const mNum = Number(m);
+    const dNum = Number(d);
+    if (mNum >= 1 && mNum <= 12 && dNum >= 1 && dNum <= 31) {
+      return `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
+    }
   }
 
   const fallback = new Date(str);
   if (!Number.isNaN(fallback.getTime())) {
     return fallback.toISOString().slice(0, 10);
+  }
+  return null;
+}
+
+/**
+ * Extracts an embedded date (YYYY-MM-DD, DD.MM.YYYY, DD-MM-YYYY) from a filename if present.
+ */
+export function extractDateFromFilename(filename: string): string | null {
+  const iso = filename.match(/(\d{4})[.\-_](\d{2})[.\-_](\d{2})/);
+  if (iso) {
+    const [, y, m, d] = iso;
+    if (Number(m) >= 1 && Number(m) <= 12 && Number(d) >= 1 && Number(d) <= 31) {
+      return `${y}-${m}-${d}`;
+    }
+  }
+  const za = filename.match(/(\d{2})[.\-_](\d{2})[.\-_](\d{4})/);
+  if (za) {
+    const [, d, m, y] = za;
+    if (Number(m) >= 1 && Number(m) <= 12 && Number(d) >= 1 && Number(d) <= 31) {
+      return `${y}-${m}-${d}`;
+    }
   }
   return null;
 }
@@ -156,26 +207,52 @@ const HEADER_KEYWORDS = [
   'fee',
   'commission',
   'barcode',
+  'bar code',
+  'item',
+  'description',
+  'in stock',
+  'stock',
+  'soh',
+  'list price',
+  'price',
+  'cost',
+  'rrp',
+  'warehouse',
+  'location',
+  'reason',
+  'return',
+  'rrn',
+  'marketplace',
+  'channel',
+  'code',
+  'effective',
+  'value',
+  'amount',
 ];
 
 export function detectHeaderRow(rawRows: unknown[][]): {
   headerRow: number;
   skipDescriptionRows: number;
+  score: number;
 } {
   let bestIndex = 0;
   let bestScore = -1;
 
-  const limit = Math.min(rawRows.length, 15);
+  const limit = Math.min(rawRows.length, 20);
   for (let i = 0; i < limit; i++) {
     const row = rawRows[i] || [];
     const nonEmpty = row.map((c) => String(c ?? '').trim()).filter(Boolean);
-    if (nonEmpty.length < 3) continue;
+    if (nonEmpty.length < 2) continue;
 
     let score = nonEmpty.length * 0.5;
     for (const cell of nonEmpty) {
       const lower = cell.toLowerCase();
       if (HEADER_KEYWORDS.some((kw) => lower.includes(kw))) {
         score += 3;
+      }
+      // Penalize rows that look purely numeric (data rows rather than headers)
+      if (/^\d+(\.\d+)?$/.test(lower)) {
+        score -= 1;
       }
     }
     if (score > bestScore) {
@@ -184,7 +261,6 @@ export function detectHeaderRow(rawRows: unknown[][]): {
     }
   }
 
-  // Check if the row immediately below the header looks like a note/description row
   let skipDescriptionRows = 0;
   const nextRow = rawRows[bestIndex + 1];
   if (nextRow) {
@@ -202,6 +278,7 @@ export function detectHeaderRow(rawRows: unknown[][]): {
   return {
     headerRow: bestIndex + 1,
     skipDescriptionRows,
+    score: bestScore,
   };
 }
 
@@ -211,6 +288,25 @@ export function extractHeaders(rawRows: unknown[][], headerRow: number): string[
     const s = String(cell ?? '').trim();
     return s || `Column ${idx + 1}`;
   });
+}
+
+function matchHeadersByRules(
+  headers: string[],
+  rules: Record<string, RegExp[]>
+): Record<string, string> {
+  const result: Record<string, string> = {};
+  const usedHeaders = new Set<string>();
+  for (const [target, patterns] of Object.entries(rules)) {
+    for (const pattern of patterns) {
+      const found = headers.find((h) => !usedHeaders.has(h) && pattern.test(h));
+      if (found) {
+        result[target] = found;
+        usedHeaders.add(found);
+        break;
+      }
+    }
+  }
+  return result;
 }
 
 export function autoGuessMapping(
@@ -227,37 +323,206 @@ export function autoGuessMapping(
     if (Object.keys(matched).length >= 3) return matched;
   }
 
-  const guessRules: Record<string, RegExp[]> = {
-    orderDate: [/order\s*date/i, /^date$/i, /sale\s*date/i],
+  return matchHeadersByRules(headers, {
+    channelSku: [
+      /channel\s*sku/i,
+      /offer\s*sku/i,
+      /std\s*code/i,
+      /^sku$/i,
+      /item\s*no\.?/i,
+      /item\s*code/i,
+      /product\s*code/i,
+      /part\s*no\.?/i,
+      /^code$/i,
+    ],
+    productTitle: [
+      /product\s*title/i,
+      /item\s*desc/i,
+      /description/i,
+      /product\s*name/i,
+      /^product$/i,
+      /item\s*name/i,
+      /^title$/i,
+    ],
+    orderDate: [/order\s*date/i, /^date$/i, /sale\s*date/i, /transaction\s*date/i],
     saleStatus: [/sale\s*status/i, /^status$/i, /order\s*status/i],
-    orderId: [/order\s*id/i, /order\s*#/i, /order\s*number/i],
-    productTitle: [/product\s*title/i, /^product$/i, /item\s*name/i, /title/i],
-    channelSku: [/channel\s*sku/i, /offer\s*sku/i, /std\s*code/i, /^sku$/i],
-    externalId: [/tsin/i, /asin/i, /fsn/i, /channel\s*id/i, /external\s*id/i],
-    brandName: [/^brand$/i, /brand\s*name/i],
-    categoryName: [/category/i, /department/i],
-    barcode: [/barcode/i, /ean/i, /gtin/i, /upc/i],
-    qty: [/^qty$/i, /quantity/i, /units/i],
-    grossSales: [/gross\s*sales/i, /gross/i, /total\s*sales/i, /revenue/i],
+    orderId: [/order\s*id/i, /order\s*#/i, /order\s*number/i, /invoice/i, /reference/i],
+    externalId: [/tsin/i, /asin/i, /fsn/i, /channel\s*id/i, /external\s*id/i, /offer\s*id/i],
+    brandName: [/^brand$/i, /brand\s*name/i, /manufacturer/i],
+    categoryName: [/category/i, /department/i, /group/i],
+    barcode: [/bar\s*code/i, /ean/i, /gtin/i, /upc/i],
+    qty: [/^qty$/i, /quantity/i, /units\s*sold/i, /^units$/i],
+    grossSales: [/gross\s*sales/i, /gross/i, /total\s*sales/i, /revenue/i, /sales\s*value/i, /^total$/i, /^amount$/i],
     commissionFee: [/commission/i, /referral\s*fee/i],
     fulfilmentFee: [/fulfilment/i, /fulfillment/i, /courier/i, /shipping\s*fee/i],
     otherFees: [/other\s*fee/i, /admin\s*fee/i],
     netSales: [/net\s*sales/i, /payout/i, /^net$/i],
     promoName: [/promo/i, /campaign/i],
-    stockOnHand: [/stock/i, /on\s*hand/i, /inventory/i],
-  };
+    stockOnHand: [/in\s*stock/i, /stock\s*on\s*hand/i, /on\s*hand/i, /\bsoh\b/i, /^stock$/i],
+  });
+}
 
-  const result: Record<string, string> = {};
-  for (const [target, patterns] of Object.entries(guessRules)) {
-    for (const pattern of patterns) {
-      const found = headers.find((h) => pattern.test(h));
-      if (found) {
-        result[target] = found;
-        break;
-      }
-    }
+export function autoGuessSohMapping(headers: string[]): Record<string, string> {
+  return matchHeadersByRules(headers, {
+    sku: [
+      /^sku$/i,
+      /std\s*code/i,
+      /item\s*no\.?/i,
+      /item\s*number/i,
+      /item\s*code/i,
+      /product\s*code/i,
+      /part\s*no\.?/i,
+      /stock\s*code/i,
+      /article/i,
+      /material/i,
+      /^code$/i,
+      /^item$/i,
+    ],
+    stockOnHand: [
+      /stock\s*on\s*hand/i,
+      /\bin\s*stock\b/i,
+      /\bsoh\b/i,
+      /on\s*hand/i,
+      /available\s*stock/i,
+      /stock\s*qty/i,
+      /^available$/i,
+      /^avail$/i,
+      /^stock$/i,
+      /qty/i,
+      /quantity/i,
+      /units/i,
+      /balance/i,
+      /inventory/i,
+    ],
+    description: [
+      /item\s*desc/i,
+      /description/i,
+      /product\s*name/i,
+      /product\s*title/i,
+      /item\s*name/i,
+      /^title$/i,
+      /^name$/i,
+      /^product$/i,
+    ],
+    barcode: [/bar\s*code/i, /ean/i, /gtin/i, /upc/i],
+    listPrice: [
+      /list\s*price/i,
+      /selling\s*price/i,
+      /retail\s*price/i,
+      /\brrp\b/i,
+      /unit\s*price/i,
+      /^price$/i,
+    ],
+    costPrice: [/unit\s*cost/i, /cost\s*price/i, /landed\s*cost/i, /^cost$/i],
+    warehouse: [/warehouse/i, /\bwh\b/i, /branch/i, /depot/i],
+    location: [/location/i, /\bdc\b/i, /hub/i, /bin/i, /store/i],
+  });
+}
+
+export function autoGuessCostMapping(headers: string[]): Record<string, string> {
+  return matchHeadersByRules(headers, {
+    sku: [
+      /^sku$/i,
+      /std\s*code/i,
+      /item\s*no\.?/i,
+      /item\s*code/i,
+      /product\s*code/i,
+      /part\s*no\.?/i,
+      /^code$/i,
+    ],
+    cost: [/unit\s*cost/i, /landed\s*cost/i, /cost\s*price/i, /cost/i, /list\s*price/i, /price/i, /amount/i],
+    effectiveDate: [/effective/i, /valid\s*from/i, /date/i],
+  });
+}
+
+export function autoGuessReturnsMapping(headers: string[]): Record<string, string> {
+  return matchHeadersByRules(headers, {
+    sku: [
+      /^sku$/i,
+      /std\s*code/i,
+      /item\s*no\.?/i,
+      /item\s*code/i,
+      /product\s*code/i,
+      /^code$/i,
+    ],
+    qty: [/qty/i, /quantity/i, /units/i, /returned/i],
+    reason: [/reason/i, /comment/i, /note/i, /issue/i],
+    value: [/value/i, /amount/i, /credit/i, /refund/i, /total/i],
+    marketplace: [/marketplace/i, /channel/i, /store/i, /platform/i],
+    date: [/return\s*date/i, /request\s*date/i, /date/i],
+  });
+}
+
+export function autoGuessModuleMapping(
+  module: ImportModuleKey,
+  headers: string[],
+  existingTemplate?: ImportTemplate | null
+): Record<string, string> {
+  switch (module) {
+    case 'soh':
+      return autoGuessSohMapping(headers);
+    case 'cost':
+      return autoGuessCostMapping(headers);
+    case 'returns':
+      return autoGuessReturnsMapping(headers);
+    case 'sales':
+      return autoGuessMapping(headers, existingTemplate);
   }
-  return result;
+}
+
+/**
+ * Infers which import module a spreadsheet belongs to based on filename and detected headers.
+ */
+export function detectImportModule(
+  headers: string[],
+  filename = ''
+): { module: ImportModuleKey; confidence: 'high' | 'medium' } {
+  const fn = filename.toLowerCase();
+  const joined = headers.map((h) => h.toLowerCase()).join(' | ');
+
+  if (/\breturn|\brrn\b|credit\s*note|rma/.test(fn) || (/reason/.test(joined) && /return|rrn/.test(joined))) {
+    return { module: 'returns', confidence: 'high' };
+  }
+  if (/cost\s*hist|landed\s*cost|supplier\s*cost/.test(fn) || (/cost/.test(joined) && !/in\s*stock|on\s*hand|soh|gross\s*sales/.test(joined))) {
+    return { module: 'cost', confidence: 'high' };
+  }
+  if (/\bsoh\b|stock\s*on\s*hand|inventory/.test(fn) || /in\s*stock|stock\s*on\s*hand|\bsoh\b|on\s*hand/.test(joined)) {
+    return { module: 'soh', confidence: 'high' };
+  }
+  if (/sales|orders|settlement|takealot|amazon|makro|leroy/.test(fn) || (/order/.test(joined) && /gross|sales|qty|units/.test(joined))) {
+    return { module: 'sales', confidence: 'high' };
+  }
+
+  // Fallback heuristic by header scores
+  const sohMatch = autoGuessSohMapping(headers);
+  const salesMatch = autoGuessMapping(headers);
+  if (sohMatch.sku && sohMatch.stockOnHand && !salesMatch.orderDate) {
+    return { module: 'soh', confidence: 'medium' };
+  }
+  if (salesMatch.channelSku && salesMatch.orderDate && salesMatch.grossSales) {
+    return { module: 'sales', confidence: 'medium' };
+  }
+  const costMatch = autoGuessCostMapping(headers);
+  if (costMatch.sku && costMatch.cost) {
+    return { module: 'cost', confidence: 'medium' };
+  }
+  return { module: 'soh', confidence: 'medium' };
+}
+
+export function selectSheetFromParsed(
+  parsed: ParsedSheetData,
+  sheetName: string
+): ParsedSheetData {
+  const rawRows = parsed.sheetRowsByName[sheetName] ?? parsed.rawRows;
+  const detected = detectHeaderRow(rawRows);
+  return {
+    ...parsed,
+    selectedSheet: sheetName,
+    rawRows,
+    detectedHeaderRow: detected.headerRow,
+    headers: extractHeaders(rawRows, detected.headerRow),
+    suggestedSkipDescriptionRows: detected.skipDescriptionRows,
+  };
 }
 
 export async function parseSpreadsheetFile(file: File): Promise<ParsedSheetData> {
@@ -274,6 +539,7 @@ export async function parseSpreadsheetFile(file: File): Promise<ParsedSheetData>
       filename: file.name,
       sheetNames: ['CSV'],
       selectedSheet: 'CSV',
+      sheetRowsByName: { CSV: rawRows },
       rawRows,
       detectedHeaderRow: detected.headerRow,
       headers: extractHeaders(rawRows, detected.headerRow),
@@ -287,22 +553,44 @@ export async function parseSpreadsheetFile(file: File): Promise<ParsedSheetData>
     raw: false, // Preserve formatted strings for leading-zero SKUs/barcodes when possible
     cellDates: false,
   });
-  const selectedSheet = workbook.SheetNames[0];
-  const sheet = workbook.Sheets[selectedSheet];
-  const rawRows = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
-    header: 1,
-    raw: false,
-    defval: '',
-  });
-  const detected = detectHeaderRow(rawRows);
+
+  const sheetRowsByName: Record<string, unknown[][]> = {};
+  let bestSheet = workbook.SheetNames[0];
+  let bestSheetTotalScore = -Infinity;
+  let bestDetected = { headerRow: 1, skipDescriptionRows: 0, score: -1 };
+
+  for (const sheetName of workbook.SheetNames) {
+    const sheet = workbook.Sheets[sheetName];
+    const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
+      header: 1,
+      raw: false,
+      defval: '',
+    });
+    sheetRowsByName[sheetName] = rows;
+
+    const detected = detectHeaderRow(rows);
+    const populatedRows = rows.filter((r) =>
+      r.some((c) => String(c ?? '').trim() !== '')
+    ).length;
+    const sheetScore = detected.score + Math.min(populatedRows, 50) * 0.25;
+
+    if (populatedRows >= 2 && sheetScore > bestSheetTotalScore) {
+      bestSheetTotalScore = sheetScore;
+      bestSheet = sheetName;
+      bestDetected = detected;
+    }
+  }
+
+  const selectedRows = sheetRowsByName[bestSheet] ?? [];
   return {
     filename: file.name,
     sheetNames: workbook.SheetNames,
-    selectedSheet,
-    rawRows,
-    detectedHeaderRow: detected.headerRow,
-    headers: extractHeaders(rawRows, detected.headerRow),
-    suggestedSkipDescriptionRows: detected.skipDescriptionRows,
+    selectedSheet: bestSheet,
+    sheetRowsByName,
+    rawRows: selectedRows,
+    detectedHeaderRow: bestDetected.headerRow,
+    headers: extractHeaders(selectedRows, bestDetected.headerRow),
+    suggestedSkipDescriptionRows: bestDetected.skipDescriptionRows,
   };
 }
 
@@ -312,14 +600,12 @@ export function isSectionHeaderRow(cells: unknown[]): string | null {
     .filter((s) => s !== '');
   if (nonEmpty.length === 0) return null;
 
-  // Pattern 1: Row starts with "." or "•" followed by a category title (e.g. [".", "Small Appliances"] or [". Small Appliances"])
   if (nonEmpty[0] === '.' && nonEmpty.length >= 2) {
     return nonEmpty[1];
   }
   if (/^\.\s+.+/.test(nonEmpty[0]) && nonEmpty.length <= 2) {
     return nonEmpty[0].replace(/^\.\s+/, '').trim();
   }
-  // Pattern 2: Title-only section row (1 populated cell, no numbers, not an #N/A marker)
   if (
     nonEmpty.length === 1 &&
     !NA_LITERALS.has(nonEmpty[0].toUpperCase()) &&
@@ -409,6 +695,7 @@ export function runMarketplaceSalesImport(params: {
     return headers.indexOf(mapped);
   };
 
+  const hasOrderIdCol = colIndex('orderId') >= 0;
   const dataStartIndex = headerRow - 1 + 1 + skipDescriptionRows;
   const warnings: ImportWarning[] = [];
   const ordersToUpsert: SalesOrder[] = [];
@@ -432,7 +719,6 @@ export function runMarketplaceSalesImport(params: {
     const isEmpty = row.every((c) => String(c ?? '').trim() === '');
     if (isEmpty) continue;
 
-    // Detect category section-header rows automatically
     const sectionTitle = isSectionHeaderRow(row);
     if (sectionTitle) {
       currentSectionCategory = sectionTitle;
@@ -473,7 +759,6 @@ export function runMarketplaceSalesImport(params: {
     const promoCell = cleanCellString(getCell('promoName'));
     const stockCell = cleanNumber(getCell('stockOnHand'));
 
-    // Track #N/A values across mapped columns
     const naChecks: Array<[string, boolean]> = [
       ['Sale Status', statusCell.isNa],
       ['Order ID', orderIdCell.isNa],
@@ -497,7 +782,6 @@ export function runMarketplaceSalesImport(params: {
       }
     }
 
-    // Flag negative stock if present
     if (stockCell.value !== null && stockCell.value < 0) {
       warnings.push({
         row: rowNumber,
@@ -509,7 +793,6 @@ export function runMarketplaceSalesImport(params: {
       rowNotes.push(`Negative stock (${stockCell.value})`);
     }
 
-    // Brand alias resolution & auto-suggestion
     let resolvedBrandName = 'Unassigned';
     let brandIsSuggested = false;
     if (brandCell.value) {
@@ -536,10 +819,13 @@ export function runMarketplaceSalesImport(params: {
       detectedCategorySet.add(effectiveCategory);
     }
 
-    // Validation checks
+    const skuStr = skuCell.value ?? extIdCell.value ?? '';
+    const effectiveOrderId =
+      orderIdCell.value ?? (!hasOrderIdCol && skuStr ? `AUTO-R${rowNumber}-${skuStr}` : null);
+
     const errorsForRow: string[] = [];
     if (!parsedDate) errorsForRow.push('Invalid or missing Order Date');
-    if (!orderIdCell.value) errorsForRow.push('Missing Order ID');
+    if (!effectiveOrderId) errorsForRow.push('Missing Order ID');
     if (!skuCell.value && !extIdCell.value) errorsForRow.push('Missing Channel SKU and Channel ID');
     if (qtyCell.value === null || qtyCell.invalid) errorsForRow.push('Invalid or missing Qty');
     if (grossCell.value === null || grossCell.invalid) errorsForRow.push('Invalid or missing Gross Sales');
@@ -553,7 +839,7 @@ export function runMarketplaceSalesImport(params: {
       });
       previewRows.push({
         rowNumber,
-        orderId: orderIdCell.value ?? '—',
+        orderId: effectiveOrderId ?? '—',
         orderDate: parsedDate ?? 'Invalid',
         channelSku: skuCell.value ?? '—',
         externalId: extIdCell.value,
@@ -570,8 +856,6 @@ export function runMarketplaceSalesImport(params: {
       continue;
     }
 
-    // Match listing or product stdCode
-    const skuStr = skuCell.value ?? extIdCell.value ?? '';
     const listingMatch = listings.find(
       (l) =>
         l.channelId === channel.id &&
@@ -613,7 +897,6 @@ export function runMarketplaceSalesImport(params: {
 
     const productId = productMatch ? productMatch.stdCode : skuStr;
 
-    // Bootstrap product catalog record if not yet present in workspace
     if (!productMatch && skuStr && !productsToUpsertMap.has(skuStr)) {
       const unitSellingPrice =
         qtyCell.value && qtyCell.value > 0
@@ -635,8 +918,8 @@ export function runMarketplaceSalesImport(params: {
 
     rowsOk++;
     ordersToUpsert.push({
-      id: `ord-${channel.code.toLowerCase()}-${orderIdCell.value}-${productId}`,
-      orderId: orderIdCell.value!,
+      id: `ord-${channel.code.toLowerCase()}-${effectiveOrderId}-${productId}`,
+      orderId: effectiveOrderId!,
       orderDate: parsedDate!,
       channelId: channel.id,
       productId,
@@ -652,7 +935,7 @@ export function runMarketplaceSalesImport(params: {
 
     previewRows.push({
       rowNumber,
-      orderId: orderIdCell.value!,
+      orderId: effectiveOrderId!,
       orderDate: parsedDate!,
       channelSku: skuStr,
       externalId: extIdCell.value,
@@ -687,7 +970,7 @@ export function runMarketplaceSalesImport(params: {
  * without injecting any sample/mock business records.
  */
 export function buildBlankCsvTemplate(
-  module: 'sales' | 'soh' | 'cost' | 'returns'
+  module: ImportModuleKey
 ): string {
   switch (module) {
     case 'sales':
@@ -696,7 +979,7 @@ export function buildBlankCsvTemplate(
       ]);
     case 'soh':
       return Papa.unparse([
-        ['SKU', 'Description', 'Stock On Hand', 'Warehouse', 'Location'],
+        ['Item No.', 'Item Description', 'Bar Code', 'In Stock', 'List Price', 'Warehouse', 'Location'],
       ]);
     case 'cost':
       return Papa.unparse([
@@ -720,6 +1003,8 @@ export interface SohImportResult {
   rowsRead: number;
   rowsOk: number;
   rowsRejected: number;
+  detectedMapping: Record<string, string>;
+  snapshotDate?: string;
   productsToUpsert: Product[];
   locationsToCreate: Location[];
   snapshotPatches: Array<{
@@ -733,6 +1018,8 @@ export interface SohImportResult {
     rowNumber: number;
     sku: string;
     description: string;
+    barcode: string | null;
+    listPrice: number | null;
     warehouse: string;
     location: string;
     stockOnHand: number;
@@ -745,24 +1032,39 @@ export function runSohImport(params: {
   rawRows: unknown[][];
   headerRow: number;
   skipDescriptionRows: number;
+  columnMapping?: Record<string, string>;
+  filename?: string;
   products: Product[];
   locations: Location[];
 }): SohImportResult {
-  const { rawRows, headerRow, skipDescriptionRows, products, locations } = params;
+  const { rawRows, headerRow, skipDescriptionRows, columnMapping, filename, products, locations } = params;
   const headers = extractHeaders(rawRows, headerRow);
-  const findCol = (patterns: RegExp[]) =>
-    headers.findIndex((h) => patterns.some((p) => p.test(h)));
+  const effectiveMapping =
+    columnMapping && Object.values(columnMapping).some(Boolean)
+      ? columnMapping
+      : autoGuessSohMapping(headers);
 
-  const skuIdx = findCol([/^sku$/i, /std\s*code/i, /item/i]);
-  const descIdx = findCol([/description/i, /title/i, /product/i]);
-  const qtyIdx = findCol([/stock\s*on\s*hand/i, /soh/i, /on\s*hand/i, /qty/i]);
-  const whIdx = findCol([/warehouse/i]);
-  const locIdx = findCol([/location/i, /\bdc\b/i]);
+  const colIdx = (key: string) => {
+    const mapped = effectiveMapping[key];
+    return mapped ? headers.indexOf(mapped) : -1;
+  };
 
-  const existingSkus = new Set(products.map((p) => p.stdCode));
-  const locMap = new Map<string, Location>();
-  locations.forEach((l) => locMap.set(l.code.toLowerCase(), l));
-  const newProductsMap = new Map<string, Product>();
+  const skuIdx = colIdx('sku');
+  const descIdx = colIdx('description');
+  const qtyIdx = colIdx('stockOnHand');
+  const barcodeIdx = colIdx('barcode');
+  const priceIdx = colIdx('listPrice');
+  const costIdx = colIdx('costPrice');
+  const whIdx = colIdx('warehouse');
+  const locIdx = colIdx('location');
+
+  const defaultOwnWh =
+    locations.find((l) => l.active && l.type === 'own-warehouse') ?? null;
+  const fallbackWhCode = defaultOwnWh?.code ?? 'MAIN-WH';
+  const snapshotDate = filename ? extractDateFromFilename(filename) ?? undefined : undefined;
+
+  const existingProductMap = new Map(products.map((p) => [p.stdCode, p]));
+  const productsToUpsertMap = new Map<string, Product>();
   const newLocationsMap = new Map<string, Location>();
   const dataStartIndex = headerRow - 1 + 1 + skipDescriptionRows;
 
@@ -782,12 +1084,17 @@ export function runSohImport(params: {
     const sku = cleanSkuOrBarcode(skuIdx >= 0 ? row[skuIdx] : undefined).value ?? '';
     const desc = cleanCellString(descIdx >= 0 ? row[descIdx] : undefined).value ?? '';
     const soh = cleanNumber(qtyIdx >= 0 ? row[qtyIdx] : undefined);
-    const wh = cleanCellString(whIdx >= 0 ? row[whIdx] : undefined).value ?? 'MAIN-WH';
+    const barcode = cleanSkuOrBarcode(barcodeIdx >= 0 ? row[barcodeIdx] : undefined).value;
+    const listPrice = cleanNumber(priceIdx >= 0 ? row[priceIdx] : undefined);
+    const costPrice = cleanNumber(costIdx >= 0 ? row[costIdx] : undefined);
+    const wh = cleanCellString(whIdx >= 0 ? row[whIdx] : undefined).value ?? fallbackWhCode;
     const loc = cleanCellString(locIdx >= 0 ? row[locIdx] : undefined).value ?? wh;
 
     const reasons: string[] = [];
-    if (!sku) reasons.push('Missing SKU');
-    if (soh.value === null || soh.invalid) reasons.push('Invalid Stock On Hand quantity');
+    if (!sku) reasons.push(skuIdx < 0 ? 'SKU / Item No. column not detected' : 'Missing SKU');
+    if (soh.value === null || soh.invalid) {
+      reasons.push(qtyIdx < 0 ? 'Stock On Hand / In Stock column not detected' : 'Invalid Stock On Hand quantity');
+    }
 
     if (reasons.length > 0) {
       rowsRejected++;
@@ -797,6 +1104,8 @@ export function runSohImport(params: {
         rowNumber,
         sku: sku || '—',
         description: desc,
+        barcode,
+        listPrice: listPrice.value,
         warehouse: wh,
         location: loc,
         stockOnHand: soh.value ?? 0,
@@ -824,7 +1133,7 @@ export function runSohImport(params: {
       matchedLoc = {
         id: `loc-${locCode.toLowerCase().replace(/[^a-z0-9]/g, '-')}`,
         code: locCode,
-        name: loc.trim(),
+        name: loc.trim() === 'MAIN-WH' ? 'Main Warehouse' : loc.trim(),
         type: isWarehouse ? 'own-warehouse' : 'channel-DC',
         parentChannelId: null,
         demandSharePct: isWarehouse ? 0 : 100,
@@ -833,20 +1142,45 @@ export function runSohImport(params: {
       newLocationsMap.set(loc.toLowerCase(), matchedLoc);
     }
 
-    // Bootstrap product record from SOH if SKU does not exist yet
-    if (!existingSkus.has(sku) && !newProductsMap.has(sku)) {
-      newProductsMap.set(sku, {
-        stdCode: sku,
-        title: desc || sku,
-        brandId: '',
-        categoryId: '',
-        status: 'Active',
-        cost: 0,
-        rrpIncVat: 0,
-        packSize: 1,
-        barcode: null,
-        attributes: {},
-      });
+    // Bootstrap or enrich product record from SOH (title, barcode, list price, cost)
+    const existingProd = existingProductMap.get(sku);
+    const parsedPrice = listPrice.value !== null && listPrice.value >= 0 ? Number(listPrice.value.toFixed(2)) : null;
+    const parsedCost = costPrice.value !== null && costPrice.value >= 0 ? Number(costPrice.value.toFixed(2)) : null;
+
+    if (!existingProd) {
+      if (!productsToUpsertMap.has(sku)) {
+        productsToUpsertMap.set(sku, {
+          stdCode: sku,
+          title: desc || sku,
+          brandId: '',
+          categoryId: '',
+          status: 'Active',
+          cost: parsedCost ?? 0,
+          rrpIncVat: parsedPrice ?? 0,
+          packSize: 1,
+          barcode: barcode ?? null,
+          attributes: {},
+        });
+      }
+    } else {
+      const nextTitle = existingProd.title === existingProd.stdCode && desc ? desc : existingProd.title;
+      const nextBarcode = existingProd.barcode || barcode || null;
+      const nextRrp = parsedPrice !== null && parsedPrice > 0 ? parsedPrice : existingProd.rrpIncVat;
+      const nextCost = parsedCost !== null && parsedCost > 0 && existingProd.cost === 0 ? parsedCost : existingProd.cost;
+      if (
+        nextTitle !== existingProd.title ||
+        nextBarcode !== existingProd.barcode ||
+        nextRrp !== existingProd.rrpIncVat ||
+        nextCost !== existingProd.cost
+      ) {
+        productsToUpsertMap.set(sku, {
+          ...existingProd,
+          title: nextTitle,
+          barcode: nextBarcode,
+          rrpIncVat: nextRrp,
+          cost: nextCost,
+        });
+      }
     }
 
     rowsOk++;
@@ -860,6 +1194,8 @@ export function runSohImport(params: {
       rowNumber,
       sku,
       description: desc || sku,
+      barcode,
+      listPrice: parsedPrice,
       warehouse: wh,
       location: matchedLoc.code,
       stockOnHand: Math.round(soh.value!),
@@ -872,7 +1208,9 @@ export function runSohImport(params: {
     rowsRead,
     rowsOk,
     rowsRejected,
-    productsToUpsert: Array.from(newProductsMap.values()),
+    detectedMapping: effectiveMapping,
+    snapshotDate,
+    productsToUpsert: Array.from(productsToUpsertMap.values()),
     locationsToCreate: Array.from(newLocationsMap.values()),
     snapshotPatches,
     errorRows,
@@ -884,6 +1222,7 @@ export interface CostImportResult {
   rowsRead: number;
   rowsOk: number;
   rowsRejected: number;
+  detectedMapping: Record<string, string>;
   costRecords: CostHistoryRecord[];
   errorRows: ImportErrorRow[];
 }
@@ -892,19 +1231,28 @@ export function runCostHistoryImport(params: {
   rawRows: unknown[][];
   headerRow: number;
   skipDescriptionRows: number;
+  columnMapping?: Record<string, string>;
   businessId: string;
   filename: string;
   products: Product[];
 }): CostImportResult {
-  const { rawRows, headerRow, skipDescriptionRows, businessId, filename } = params;
+  const { rawRows, headerRow, skipDescriptionRows, columnMapping, businessId, filename } = params;
   const headers = extractHeaders(rawRows, headerRow);
-  const findCol = (patterns: RegExp[]) =>
-    headers.findIndex((h) => patterns.some((p) => p.test(h)));
+  const effectiveMapping =
+    columnMapping && Object.values(columnMapping).some(Boolean)
+      ? columnMapping
+      : autoGuessCostMapping(headers);
 
-  const skuIdx = findCol([/^sku$/i, /std\s*code/i]);
-  const costIdx = findCol([/cost/i, /unit\s*cost/i, /price/i]);
-  const dateIdx = findCol([/effective/i, /date/i]);
+  const colIdx = (key: string) => {
+    const mapped = effectiveMapping[key];
+    return mapped ? headers.indexOf(mapped) : -1;
+  };
 
+  const skuIdx = colIdx('sku');
+  const costIdx = colIdx('cost');
+  const dateIdx = colIdx('effectiveDate');
+
+  const fallbackDate = extractDateFromFilename(filename) ?? new Date().toISOString().slice(0, 10);
   const dataStartIndex = headerRow - 1 + 1 + skipDescriptionRows;
 
   let rowsRead = 0;
@@ -921,10 +1269,16 @@ export function runCostHistoryImport(params: {
 
     const sku = cleanSkuOrBarcode(skuIdx >= 0 ? row[skuIdx] : undefined).value ?? '';
     const cost = cleanNumber(costIdx >= 0 ? row[costIdx] : undefined);
-    const effDate = parseSpreadsheetDate(dateIdx >= 0 ? row[dateIdx] : undefined);
+    const rawDateCell = dateIdx >= 0 ? cleanCellString(row[dateIdx]).value : null;
+    const effDate =
+      dateIdx >= 0
+        ? rawDateCell
+          ? parseSpreadsheetDate(rawDateCell)
+          : fallbackDate
+        : fallbackDate;
 
     const reasons: string[] = [];
-    if (!sku) reasons.push('Missing SKU');
+    if (!sku) reasons.push(skuIdx < 0 ? 'SKU / Item No. column not detected' : 'Missing SKU');
     if (cost.value === null || cost.invalid || cost.value < 0) reasons.push('Cost must be >= 0');
     if (!effDate) reasons.push('Invalid Effective Date');
 
@@ -950,13 +1304,14 @@ export function runCostHistoryImport(params: {
     });
   }
 
-  return { rowsRead, rowsOk, rowsRejected, costRecords, errorRows };
+  return { rowsRead, rowsOk, rowsRejected, detectedMapping: effectiveMapping, costRecords, errorRows };
 }
 
 export interface ReturnsImportResult {
   rowsRead: number;
   rowsOk: number;
   rowsRejected: number;
+  detectedMapping: Record<string, string>;
   returnsToUpsert: ReturnRecord[];
   errorRows: ImportErrorRow[];
 }
@@ -965,21 +1320,31 @@ export function runReturnsImport(params: {
   rawRows: unknown[][];
   headerRow: number;
   skipDescriptionRows: number;
+  columnMapping?: Record<string, string>;
+  filename?: string;
   products: Product[];
   channels: Channel[];
 }): ReturnsImportResult {
-  const { rawRows, headerRow, skipDescriptionRows, products, channels } = params;
+  const { rawRows, headerRow, skipDescriptionRows, columnMapping, filename, products, channels } = params;
   const headers = extractHeaders(rawRows, headerRow);
-  const findCol = (patterns: RegExp[]) =>
-    headers.findIndex((h) => patterns.some((p) => p.test(h)));
+  const effectiveMapping =
+    columnMapping && Object.values(columnMapping).some(Boolean)
+      ? columnMapping
+      : autoGuessReturnsMapping(headers);
 
-  const skuIdx = findCol([/^sku$/i, /std\s*code/i]);
-  const reasonIdx = findCol([/reason/i]);
-  const qtyIdx = findCol([/qty/i, /quantity/i]);
-  const valIdx = findCol([/value/i, /amount/i]);
-  const mktIdx = findCol([/marketplace/i, /channel/i]);
-  const dateIdx = findCol([/date/i]);
+  const colIdx = (key: string) => {
+    const mapped = effectiveMapping[key];
+    return mapped ? headers.indexOf(mapped) : -1;
+  };
 
+  const skuIdx = colIdx('sku');
+  const reasonIdx = colIdx('reason');
+  const qtyIdx = colIdx('qty');
+  const valIdx = colIdx('value');
+  const mktIdx = colIdx('marketplace');
+  const dateIdx = colIdx('date');
+
+  const fallbackDate = (filename ? extractDateFromFilename(filename) : null) ?? new Date().toISOString().slice(0, 10);
   const dataStartIndex = headerRow - 1 + 1 + skipDescriptionRows;
 
   let rowsRead = 0;
@@ -999,7 +1364,13 @@ export function runReturnsImport(params: {
     const qty = cleanNumber(qtyIdx >= 0 ? row[qtyIdx] : undefined);
     const val = cleanNumber(valIdx >= 0 ? row[valIdx] : undefined);
     const mkt = cleanCellString(mktIdx >= 0 ? row[mktIdx] : undefined).value ?? '';
-    const retDate = parseSpreadsheetDate(dateIdx >= 0 ? row[dateIdx] : undefined);
+    const rawDateCell = dateIdx >= 0 ? cleanCellString(row[dateIdx]).value : null;
+    const retDate =
+      dateIdx >= 0
+        ? rawDateCell
+          ? parseSpreadsheetDate(rawDateCell)
+          : fallbackDate
+        : fallbackDate;
 
     const matchedChannel =
       channels.find(
@@ -1009,7 +1380,7 @@ export function runReturnsImport(params: {
       ) ?? channels[0];
 
     const reasons: string[] = [];
-    if (!sku) reasons.push('Missing SKU');
+    if (!sku) reasons.push(skuIdx < 0 ? 'SKU / Item No. column not detected' : 'Missing SKU');
     if (qty.value === null || qty.invalid || qty.value <= 0) reasons.push('Quantity must be > 0');
     if (!retDate) reasons.push('Invalid Return Date');
 
@@ -1043,5 +1414,5 @@ export function runReturnsImport(params: {
     });
   }
 
-  return { rowsRead, rowsOk, rowsRejected, returnsToUpsert, errorRows };
+  return { rowsRead, rowsOk, rowsRejected, detectedMapping: effectiveMapping, returnsToUpsert, errorRows };
 }

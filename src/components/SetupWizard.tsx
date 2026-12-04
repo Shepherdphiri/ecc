@@ -13,9 +13,13 @@ import { useWorkspace } from '../lib/store';
 import {
   CostImportResult,
   ImporterDryRunResult,
+  ParsedSheetData,
   ReturnsImportResult,
   SohImportResult,
+  autoGuessCostMapping,
   autoGuessMapping,
+  autoGuessReturnsMapping,
+  autoGuessSohMapping,
   buildBlankCsvTemplate,
   parseSpreadsheetFile,
   runCostHistoryImport,
@@ -26,7 +30,7 @@ import {
 import { exportRowsToCsv } from '../lib/export';
 import { getSalesHistoryCoverage } from '../lib/ai-readiness';
 import { computeStockReplenCommand } from '../lib/replenishment-engine';
-import { ChannelType } from '../lib/types';
+import { Channel, ChannelType } from '../lib/types';
 
 interface SetupWizardProps {
   onFinishToOverview: () => void;
@@ -61,6 +65,7 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
 
   const existingBiz = state.businesses[0];
   const [step, setStep] = useState<number>(existingBiz ? 2 : 1);
+  const [autoProceed, setAutoProceed] = useState<boolean>(true);
 
   // Step 1: Business Profile Form
   const [bizName, setBizName] = useState(existingBiz?.name ?? '');
@@ -83,15 +88,29 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
   const [selectedChannelId, setSelectedChannelId] = useState<string>(
     state.channels[0]?.id ?? ''
   );
-  const [sohPreview, setSohPreview] = useState<{ filename: string; res: SohImportResult } | null>(null);
+  const [sohPreview, setSohPreview] = useState<{
+    filename: string;
+    parsed: ParsedSheetData;
+    committed: boolean;
+    res: SohImportResult;
+  } | null>(null);
   const [salesPreview, setSalesPreview] = useState<{
     filename: string;
+    parsed: ParsedSheetData;
     channelId: string;
+    committed: boolean;
     res: ImporterDryRunResult;
   } | null>(null);
-  const [costPreview, setCostPreview] = useState<{ filename: string; res: CostImportResult } | null>(null);
+  const [costPreview, setCostPreview] = useState<{
+    filename: string;
+    parsed: ParsedSheetData;
+    committed: boolean;
+    res: CostImportResult;
+  } | null>(null);
   const [returnsPreview, setReturnsPreview] = useState<{
     filename: string;
+    parsed: ParsedSheetData;
+    committed: boolean;
     res: ReturnsImportResult;
   } | null>(null);
 
@@ -162,6 +181,33 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
     setNewWhCode('');
   };
 
+  const ensureDefaultChannel = (filename: string): Channel => {
+    if (activeChannel) return activeChannel;
+    const baseName = filename.replace(/\.[^/.]+$/, '').replace(/[^a-zA-Z0-9 ]/g, ' ').trim();
+    const shortName = baseName.slice(0, 24) || 'Primary Channel';
+    const chId = `ch-${Date.now()}`;
+    const ch: Channel = {
+      id: chId,
+      code: (shortName.replace(/[^A-Za-z0-9]/g, '').slice(0, 8) || 'MAIN').toUpperCase(),
+      name: shortName,
+      type: 'marketplace',
+      idFieldName: 'SKU',
+      commissionPct: 0,
+      feeModel: {
+        fulfilmentFeePerUnit: 0,
+        paymentGatewayPct: 0,
+        storageFeeMonthly: 0,
+        notes: 'Auto-created during Setup Wizard',
+      },
+      activeStatuses: ['Active', 'Buyable'],
+      exportColumns: ['SKU', 'Title', 'Qty'],
+      active: true,
+    };
+    saveChannel(ch);
+    setSelectedChannelId(chId);
+    return ch;
+  };
+
   const downloadBlankTemplate = (mod: 'sales' | 'soh' | 'cost' | 'returns') => {
     const csv = buildBlankCsvTemplate(mod);
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
@@ -174,76 +220,176 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
   };
 
   const handleSohFile = async (file: File) => {
-    const parsed = await parseSpreadsheetFile(file);
-    const res = runSohImport({
-      rawRows: parsed.rawRows,
-      headerRow: parsed.detectedHeaderRow,
-      skipDescriptionRows: parsed.suggestedSkipDescriptionRows,
-      products: state.products,
-      locations: state.locations,
-    });
-    setSohPreview({ filename: file.name, res });
+    try {
+      const parsed = await parseSpreadsheetFile(file);
+      const mapping = autoGuessSohMapping(parsed.headers);
+      const res = runSohImport({
+        rawRows: parsed.rawRows,
+        headerRow: parsed.detectedHeaderRow,
+        skipDescriptionRows: parsed.suggestedSkipDescriptionRows,
+        columnMapping: mapping,
+        filename: file.name,
+        products: state.products,
+        locations: state.locations,
+      });
+      if (autoProceed && res.rowsOk > 0) {
+        commitSohImport({
+          filename: file.name,
+          snapshotDate: res.snapshotDate,
+          rowsRead: res.rowsRead,
+          rowsOk: res.rowsOk,
+          rowsRejected: res.rowsRejected,
+          productsToUpsert: res.productsToUpsert,
+          locationsToCreate: res.locationsToCreate,
+          snapshotPatches: res.snapshotPatches,
+        });
+        setSohPreview({ filename: file.name, parsed, committed: true, res });
+      } else {
+        setSohPreview({ filename: file.name, parsed, committed: false, res });
+      }
+    } catch (err) {
+      pushToast({
+        title: 'Failed to parse SOH file',
+        description: err instanceof Error ? err.message : 'Unsupported format',
+        variant: 'error',
+      });
+    }
   };
 
   const handleSalesFile = async (file: File) => {
-    if (!activeChannel) {
-      pushToast({
-        title: 'Add a sales channel first',
-        description: 'Create at least one sales channel before uploading sales transactions.',
-        variant: 'warning',
+    try {
+      const ch = activeChannel ?? ensureDefaultChannel(file.name);
+      const parsed = await parseSpreadsheetFile(file);
+      const mapping = autoGuessMapping(parsed.headers, null);
+      const res = runMarketplaceSalesImport({
+        rawRows: parsed.rawRows,
+        headerRow: parsed.detectedHeaderRow,
+        skipDescriptionRows: parsed.suggestedSkipDescriptionRows,
+        columnMapping: mapping,
+        channel: ch,
+        brands: state.brands,
+        categories: state.categories,
+        products: state.products,
+        listings: state.listings,
       });
-      return;
+      if (autoProceed && res.rowsOk > 0) {
+        commitSalesImport({
+          filename: file.name,
+          templateId: null,
+          channelId: ch.id,
+          rowsRead: res.rowsRead,
+          rowsOk: res.rowsOk,
+          rowsRejected: res.rowsRejected,
+          errors: res.warnings,
+          ordersToUpsert: res.ordersToUpsert,
+          productsToUpsert: res.productsToUpsert,
+          suggestedBrands: res.suggestedBrands,
+          detectedCategories: res.detectedCategories,
+          unmatchedIds: res.unmatchedIds,
+        });
+        setSalesPreview({ filename: file.name, parsed, channelId: ch.id, committed: true, res });
+      } else {
+        setSalesPreview({ filename: file.name, parsed, channelId: ch.id, committed: false, res });
+      }
+    } catch (err) {
+      pushToast({
+        title: 'Failed to parse Sales file',
+        description: err instanceof Error ? err.message : 'Unsupported format',
+        variant: 'error',
+      });
     }
-    const parsed = await parseSpreadsheetFile(file);
-    const mapping = autoGuessMapping(parsed.headers, null);
-    const res = runMarketplaceSalesImport({
-      rawRows: parsed.rawRows,
-      headerRow: parsed.detectedHeaderRow,
-      skipDescriptionRows: parsed.suggestedSkipDescriptionRows,
-      columnMapping: mapping,
-      channel: activeChannel,
-      brands: state.brands,
-      categories: state.categories,
-      products: state.products,
-      listings: state.listings,
-    });
-    setSalesPreview({ filename: file.name, channelId: activeChannel.id, res });
   };
 
   const handleCostFile = async (file: File) => {
-    const parsed = await parseSpreadsheetFile(file);
-    const res = runCostHistoryImport({
-      rawRows: parsed.rawRows,
-      headerRow: parsed.detectedHeaderRow,
-      skipDescriptionRows: parsed.suggestedSkipDescriptionRows,
-      businessId: state.activeBusinessId || 'default',
-      filename: file.name,
-      products: state.products,
-    });
-    setCostPreview({ filename: file.name, res });
+    try {
+      const parsed = await parseSpreadsheetFile(file);
+      const mapping = autoGuessCostMapping(parsed.headers);
+      const res = runCostHistoryImport({
+        rawRows: parsed.rawRows,
+        headerRow: parsed.detectedHeaderRow,
+        skipDescriptionRows: parsed.suggestedSkipDescriptionRows,
+        columnMapping: mapping,
+        businessId: state.activeBusinessId || 'default',
+        filename: file.name,
+        products: state.products,
+      });
+      if (autoProceed && res.rowsOk > 0) {
+        commitCostImport({
+          filename: file.name,
+          rowsRead: res.rowsRead,
+          rowsOk: res.rowsOk,
+          rowsRejected: res.rowsRejected,
+          costRecords: res.costRecords,
+        });
+        setCostPreview({ filename: file.name, parsed, committed: true, res });
+      } else {
+        setCostPreview({ filename: file.name, parsed, committed: false, res });
+      }
+    } catch (err) {
+      pushToast({
+        title: 'Failed to parse Cost file',
+        description: err instanceof Error ? err.message : 'Unsupported format',
+        variant: 'error',
+      });
+    }
   };
 
   const handleReturnsFile = async (file: File) => {
-    const parsed = await parseSpreadsheetFile(file);
-    const res = runReturnsImport({
-      rawRows: parsed.rawRows,
-      headerRow: parsed.detectedHeaderRow,
-      skipDescriptionRows: parsed.suggestedSkipDescriptionRows,
-      products: state.products,
-      channels: state.channels,
-    });
-    setReturnsPreview({ filename: file.name, res });
+    try {
+      const parsed = await parseSpreadsheetFile(file);
+      const mapping = autoGuessReturnsMapping(parsed.headers);
+      const res = runReturnsImport({
+        rawRows: parsed.rawRows,
+        headerRow: parsed.detectedHeaderRow,
+        skipDescriptionRows: parsed.suggestedSkipDescriptionRows,
+        columnMapping: mapping,
+        filename: file.name,
+        products: state.products,
+        channels: state.channels,
+      });
+      if (autoProceed && res.rowsOk > 0) {
+        commitReturnsImport({
+          filename: file.name,
+          rowsRead: res.rowsRead,
+          rowsOk: res.rowsOk,
+          rowsRejected: res.rowsRejected,
+          returnsToUpsert: res.returnsToUpsert,
+        });
+        setReturnsPreview({ filename: file.name, parsed, committed: true, res });
+      } else {
+        setReturnsPreview({ filename: file.name, parsed, committed: false, res });
+      }
+    } catch (err) {
+      pushToast({
+        title: 'Failed to parse Returns file',
+        description: err instanceof Error ? err.message : 'Unsupported format',
+        variant: 'error',
+      });
+    }
   };
 
   return (
     <div className="space-y-6 max-w-4xl mx-auto">
-      <div>
-        <h2 className="text-xl font-semibold text-slate-900 dark:text-white">
-          First-Time Production Setup Wizard
-        </h2>
-        <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-          Configure your business profile and upload live operational spreadsheets. No demo or sample records are loaded.
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-xl font-semibold text-slate-900 dark:text-white">
+            First-Time Production Setup Wizard
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+            Configure your business profile and upload live operational spreadsheets. No demo or sample records are loaded.
+          </p>
+        </div>
+
+        <label className="inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={autoProceed}
+            onChange={(e) => setAutoProceed(e.target.checked)}
+            className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+          />
+          <Sparkles className="w-3.5 h-3.5 text-blue-600" />
+          <span>Auto-detect &amp; Proceed</span>
+        </label>
       </div>
 
       {/* Stepper */}
@@ -504,7 +650,7 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
                 Step 2: Upload SOH File (Inventory &amp; Catalog Bootstrap)
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Required columns: SKU, Description, Stock On Hand, Warehouse, Location. Uploading SOH automatically registers new SKUs in your product master.
+                Flexibly detects SKU / Item No., Stock On Hand / In Stock, Description, Bar Code, List Price, and optional Warehouse / Location across any sheet.
               </p>
             </div>
             <button
@@ -520,7 +666,7 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
           <label className="block border-2 border-dashed border-slate-300 dark:border-slate-700 rounded-xl p-8 text-center cursor-pointer hover:border-blue-500 transition-colors">
             <Upload className="w-7 h-7 text-blue-600 mx-auto mb-2" />
             <div className="text-xs font-medium text-slate-800 dark:text-slate-200">
-              Select an SOH CSV or XLSX file to validate
+              Select an SOH CSV or XLSX file {autoProceed ? 'to auto-detect & import' : 'to validate'}
             </div>
             <input
               type="file"
@@ -537,9 +683,15 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
           {sohPreview && (
             <div className="p-4 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg space-y-3 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-semibold text-slate-900 dark:text-white">
-                  {sohPreview.filename}: {sohPreview.res.rowsOk} valid · {sohPreview.res.rowsRejected} rejected
-                </span>
+                <div>
+                  <span className="font-semibold text-slate-900 dark:text-white">
+                    {sohPreview.filename} ({sohPreview.parsed.selectedSheet}):{' '}
+                    {sohPreview.res.rowsOk} valid · {sohPreview.res.rowsRejected} rejected
+                  </span>
+                  {sohPreview.committed && (
+                    <span className="ml-2 text-emerald-600 font-semibold">· Auto-committed</span>
+                  )}
+                </div>
                 <div className="flex items-center gap-2">
                   {sohPreview.res.errorRows.length > 0 && (
                     <button
@@ -550,28 +702,43 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
                       Download Errors
                     </button>
                   )}
-                  <button
-                    type="button"
-                    disabled={sohPreview.res.rowsOk === 0}
-                    onClick={() => {
-                      commitSohImport({
-                        filename: sohPreview.filename,
-                        rowsRead: sohPreview.res.rowsRead,
-                        rowsOk: sohPreview.res.rowsOk,
-                        rowsRejected: sohPreview.res.rowsRejected,
-                        productsToUpsert: sohPreview.res.productsToUpsert,
-                        locationsToCreate: sohPreview.res.locationsToCreate,
-                        snapshotPatches: sohPreview.res.snapshotPatches,
-                      });
-                      setSohPreview(null);
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-medium rounded-md disabled:opacity-40"
-                  >
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    Commit SOH Upload
-                  </button>
+                  {!sohPreview.committed && (
+                    <button
+                      type="button"
+                      disabled={sohPreview.res.rowsOk === 0}
+                      onClick={() => {
+                        commitSohImport({
+                          filename: sohPreview.filename,
+                          snapshotDate: sohPreview.res.snapshotDate,
+                          rowsRead: sohPreview.res.rowsRead,
+                          rowsOk: sohPreview.res.rowsOk,
+                          rowsRejected: sohPreview.res.rowsRejected,
+                          productsToUpsert: sohPreview.res.productsToUpsert,
+                          locationsToCreate: sohPreview.res.locationsToCreate,
+                          snapshotPatches: sohPreview.res.snapshotPatches,
+                        });
+                        setSohPreview((p) => (p ? { ...p, committed: true } : null));
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-medium rounded-md disabled:opacity-40"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      Commit SOH Upload
+                    </button>
+                  )}
                 </div>
               </div>
+              {Object.keys(sohPreview.res.detectedMapping).length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {Object.entries(sohPreview.res.detectedMapping).map(([k, v]) => (
+                    <span
+                      key={k}
+                      className="px-2 py-0.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded font-mono text-[11px]"
+                    >
+                      {v} → {k}
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
@@ -610,7 +777,7 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
                 Step 3: Upload Sales Files
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Upload order/settlement exports for each marketplace channel. Upload 90+ days of history to unlock AI forecasting.
+                Auto-detects columns across marketplace exports. Upload 90+ days of history to unlock AI forecasting.
               </p>
             </div>
             <button
@@ -624,9 +791,9 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
           </div>
 
           {state.channels.length === 0 ? (
-            <div className="p-4 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-lg space-y-3 text-xs">
-              <div className="font-medium text-amber-800 dark:text-amber-300">
-                Add at least one sales channel before uploading sales files:
+            <div className="p-4 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg space-y-3 text-xs">
+              <div className="text-slate-600 dark:text-slate-300">
+                Optional: add a channel below, or upload a sales file and a channel will be created automatically.
               </div>
               <div className="flex flex-wrap gap-2">
                 <input
@@ -634,14 +801,14 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
                   value={newChannelCode}
                   onChange={(e) => setNewChannelCode(e.target.value)}
                   placeholder="Code"
-                  className="w-24 px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md"
+                  className="w-24 px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md"
                 />
                 <input
                   type="text"
                   value={newChannelName}
                   onChange={(e) => setNewChannelName(e.target.value)}
                   placeholder="Channel name"
-                  className="flex-1 min-w-[160px] px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md"
+                  className="flex-1 min-w-[160px] px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md"
                 />
                 <button
                   type="button"
@@ -673,7 +840,7 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
           <label className="block border-2 border-dashed border-slate-300 dark:border-slate-700 rounded-xl p-8 text-center cursor-pointer hover:border-blue-500 transition-colors">
             <Upload className="w-7 h-7 text-blue-600 mx-auto mb-2" />
             <div className="text-xs font-medium text-slate-800 dark:text-slate-200">
-              Select a marketplace Sales CSV or XLSX file
+              Select a marketplace Sales CSV or XLSX file {autoProceed ? 'to auto-detect & import' : ''}
             </div>
             <input
               type="file"
@@ -689,34 +856,42 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
 
           {salesPreview && (
             <div className="p-4 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="font-semibold text-slate-900 dark:text-white">
-                {salesPreview.filename}: {salesPreview.res.rowsOk} valid · {salesPreview.res.rowsRejected} rejected
-              </span>
-              <button
-                type="button"
-                disabled={salesPreview.res.rowsOk === 0}
-                onClick={() => {
-                  commitSalesImport({
-                    filename: salesPreview.filename,
-                    templateId: null,
-                    channelId: salesPreview.channelId,
-                    rowsRead: salesPreview.res.rowsRead,
-                    rowsOk: salesPreview.res.rowsOk,
-                    rowsRejected: salesPreview.res.rowsRejected,
-                    errors: salesPreview.res.warnings,
-                    ordersToUpsert: salesPreview.res.ordersToUpsert,
-                    productsToUpsert: salesPreview.res.productsToUpsert,
-                    suggestedBrands: salesPreview.res.suggestedBrands,
-                    detectedCategories: salesPreview.res.detectedCategories,
-                    unmatchedIds: salesPreview.res.unmatchedIds,
-                  });
-                  setSalesPreview(null);
-                }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-medium rounded-md disabled:opacity-40"
-              >
-                <CheckCircle2 className="w-3.5 h-3.5" />
-                Commit Sales Upload
-              </button>
+              <div>
+                <span className="font-semibold text-slate-900 dark:text-white">
+                  {salesPreview.filename} ({salesPreview.parsed.selectedSheet}):{' '}
+                  {salesPreview.res.rowsOk} valid · {salesPreview.res.rowsRejected} rejected
+                </span>
+                {salesPreview.committed && (
+                  <span className="ml-2 text-emerald-600 font-semibold">· Auto-committed</span>
+                )}
+              </div>
+              {!salesPreview.committed && (
+                <button
+                  type="button"
+                  disabled={salesPreview.res.rowsOk === 0}
+                  onClick={() => {
+                    commitSalesImport({
+                      filename: salesPreview.filename,
+                      templateId: null,
+                      channelId: salesPreview.channelId,
+                      rowsRead: salesPreview.res.rowsRead,
+                      rowsOk: salesPreview.res.rowsOk,
+                      rowsRejected: salesPreview.res.rowsRejected,
+                      errors: salesPreview.res.warnings,
+                      ordersToUpsert: salesPreview.res.ordersToUpsert,
+                      productsToUpsert: salesPreview.res.productsToUpsert,
+                      suggestedBrands: salesPreview.res.suggestedBrands,
+                      detectedCategories: salesPreview.res.detectedCategories,
+                      unmatchedIds: salesPreview.res.unmatchedIds,
+                    });
+                    setSalesPreview((p) => (p ? { ...p, committed: true } : null));
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-medium rounded-md disabled:opacity-40"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Commit Sales Upload
+                </button>
+              )}
             </div>
           )}
 
@@ -755,7 +930,7 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
                 Step 4: Upload Cost File
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Required columns: SKU, Cost, Effective Date. Gross Profit calculations remain N/A until SKU costs are uploaded.
+                Auto-detects SKU / Item No., Cost / Price, and optional Effective Date. Gross Profit calculations remain N/A until SKU costs are uploaded.
               </p>
             </div>
             <button
@@ -771,7 +946,7 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
           <label className="block border-2 border-dashed border-slate-300 dark:border-slate-700 rounded-xl p-8 text-center cursor-pointer hover:border-blue-500 transition-colors">
             <Upload className="w-7 h-7 text-blue-600 mx-auto mb-2" />
             <div className="text-xs font-medium text-slate-800 dark:text-slate-200">
-              Select a SKU Cost History CSV or XLSX file
+              Select a SKU Cost History CSV or XLSX file {autoProceed ? 'to auto-detect & import' : ''}
             </div>
             <input
               type="file"
@@ -787,27 +962,35 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
 
           {costPreview && (
             <div className="p-4 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="font-semibold text-slate-900 dark:text-white">
-                {costPreview.filename}: {costPreview.res.rowsOk} valid · {costPreview.res.rowsRejected} rejected
-              </span>
-              <button
-                type="button"
-                disabled={costPreview.res.rowsOk === 0}
-                onClick={() => {
-                  commitCostImport({
-                    filename: costPreview.filename,
-                    rowsRead: costPreview.res.rowsRead,
-                    rowsOk: costPreview.res.rowsOk,
-                    rowsRejected: costPreview.res.rowsRejected,
-                    costRecords: costPreview.res.costRecords,
-                  });
-                  setCostPreview(null);
-                }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-medium rounded-md disabled:opacity-40"
-              >
-                <CheckCircle2 className="w-3.5 h-3.5" />
-                Commit Cost Upload
-              </button>
+              <div>
+                <span className="font-semibold text-slate-900 dark:text-white">
+                  {costPreview.filename} ({costPreview.parsed.selectedSheet}):{' '}
+                  {costPreview.res.rowsOk} valid · {costPreview.res.rowsRejected} rejected
+                </span>
+                {costPreview.committed && (
+                  <span className="ml-2 text-emerald-600 font-semibold">· Auto-committed</span>
+                )}
+              </div>
+              {!costPreview.committed && (
+                <button
+                  type="button"
+                  disabled={costPreview.res.rowsOk === 0}
+                  onClick={() => {
+                    commitCostImport({
+                      filename: costPreview.filename,
+                      rowsRead: costPreview.res.rowsRead,
+                      rowsOk: costPreview.res.rowsOk,
+                      rowsRejected: costPreview.res.rowsRejected,
+                      costRecords: costPreview.res.costRecords,
+                    });
+                    setCostPreview((p) => (p ? { ...p, committed: true } : null));
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-medium rounded-md disabled:opacity-40"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Commit Cost Upload
+                </button>
+              )}
             </div>
           )}
 
@@ -846,7 +1029,7 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
                 Step 5: Upload Returns File
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Required columns: SKU, Reason, Quantity, Value, Marketplace, Date.
+                Auto-detects SKU / Item No., Quantity, Reason, Value, Marketplace, and optional Date.
               </p>
             </div>
             <button
@@ -862,7 +1045,7 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
           <label className="block border-2 border-dashed border-slate-300 dark:border-slate-700 rounded-xl p-8 text-center cursor-pointer hover:border-blue-500 transition-colors">
             <Upload className="w-7 h-7 text-blue-600 mx-auto mb-2" />
             <div className="text-xs font-medium text-slate-800 dark:text-slate-200">
-              Select a Returns CSV or XLSX file
+              Select a Returns CSV or XLSX file {autoProceed ? 'to auto-detect & import' : ''}
             </div>
             <input
               type="file"
@@ -878,27 +1061,35 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
 
           {returnsPreview && (
             <div className="p-4 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="font-semibold text-slate-900 dark:text-white">
-                {returnsPreview.filename}: {returnsPreview.res.rowsOk} valid · {returnsPreview.res.rowsRejected} rejected
-              </span>
-              <button
-                type="button"
-                disabled={returnsPreview.res.rowsOk === 0}
-                onClick={() => {
-                  commitReturnsImport({
-                    filename: returnsPreview.filename,
-                    rowsRead: returnsPreview.res.rowsRead,
-                    rowsOk: returnsPreview.res.rowsOk,
-                    rowsRejected: returnsPreview.res.rowsRejected,
-                    returnsToUpsert: returnsPreview.res.returnsToUpsert,
-                  });
-                  setReturnsPreview(null);
-                }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-medium rounded-md disabled:opacity-40"
-              >
-                <CheckCircle2 className="w-3.5 h-3.5" />
-                Commit Returns Upload
-              </button>
+              <div>
+                <span className="font-semibold text-slate-900 dark:text-white">
+                  {returnsPreview.filename} ({returnsPreview.parsed.selectedSheet}):{' '}
+                  {returnsPreview.res.rowsOk} valid · {returnsPreview.res.rowsRejected} rejected
+                </span>
+                {returnsPreview.committed && (
+                  <span className="ml-2 text-emerald-600 font-semibold">· Auto-committed</span>
+                )}
+              </div>
+              {!returnsPreview.committed && (
+                <button
+                  type="button"
+                  disabled={returnsPreview.res.rowsOk === 0}
+                  onClick={() => {
+                    commitReturnsImport({
+                      filename: returnsPreview.filename,
+                      rowsRead: returnsPreview.res.rowsRead,
+                      rowsOk: returnsPreview.res.rowsOk,
+                      rowsRejected: returnsPreview.res.rowsRejected,
+                      returnsToUpsert: returnsPreview.res.returnsToUpsert,
+                    });
+                    setReturnsPreview((p) => (p ? { ...p, committed: true } : null));
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-medium rounded-md disabled:opacity-40"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Commit Returns Upload
+                </button>
+              )}
             </div>
           )}
 

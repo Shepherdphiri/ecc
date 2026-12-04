@@ -1,11 +1,14 @@
 import { describe, it, expect } from 'vitest';
 import Papa from 'papaparse';
+import * as XLSX from 'xlsx';
 import {
   buildBlankCsvTemplate,
   detectHeaderRow,
+  detectImportModule,
   extractHeaders,
   autoGuessMapping,
   parseSpreadsheetDate,
+  parseSpreadsheetFile,
   runMarketplaceSalesImport,
   runSohImport,
   runCostHistoryImport,
@@ -157,11 +160,25 @@ const TEST_SOH_CSV = [
   '00999-BAD,Broken Qty Row,NOT_A_NUMBER,WH-SOH,WH-SOH',
 ].join('\n');
 
+const TEST_SOH_WITH_PRICES_CSV = [
+  '#,Item No.,Item Description,Bar Code,In Stock,List Price',
+  '1,04103101461,"LONGLIFE AAA, BLI 10",4008496609314,0,20',
+  '2,04103101461BU,LONGLIFE BATTERIES AAA BULK PACK,6009715640161,0,450',
+  '3,04600945416,SIZE 675 HEARING AID BATTERIES (6 PK),96178218,0,45',
+  '4,04606945416,SIZE 13 HEARING AID BATTERIES,96178225,1500,20',
+].join('\n');
+
 const TEST_COST_CSV = [
   'SKU,Cost,Effective Date',
   '00841-KTL,329.50,2026-09-01',
   '00912-FAN,185.00,2026-09-01',
   '00999-BAD,-10,INVALID_DATE',
+].join('\n');
+
+const TEST_FLEXIBLE_COST_CSV = [
+  'Item No.,Unit Cost',
+  '04103101461,12.50',
+  '04606945416,14.00',
 ].join('\n');
 
 const TEST_RETURNS_CSV = [
@@ -172,10 +189,10 @@ const TEST_RETURNS_CSV = [
 ].join('\n');
 
 describe('generic importer engine', () => {
-  it('converts Excel serial dates and ZA DD/MM/YYYY dates accurately', () => {
-    // 46357 -> 2026-12-01 in Excel 1900 date system
+  it('converts Excel serial dates, ZA DD/MM/YYYY, and DD.MM.YYYY dates accurately', () => {
     expect(parseSpreadsheetDate(46357)).toBe('2026-12-01');
     expect(parseSpreadsheetDate('03/12/2026')).toBe('2026-12-03');
+    expect(parseSpreadsheetDate('04.12.2026')).toBe('2026-12-04');
     expect(parseSpreadsheetDate('2026-12-04')).toBe('2026-12-04');
     expect(parseSpreadsheetDate('#N/A')).toBeNull();
   });
@@ -186,6 +203,65 @@ describe('generic importer engine', () => {
       const lines = csv.trim().split(/\r?\n/);
       expect(lines).toHaveLength(1);
     });
+  });
+
+  it('parses "# | Item No. | Item Description | Bar Code | In Stock | List Price" SOH sheets flexibly and extracts prices/barcodes', () => {
+    const parsed = Papa.parse<unknown[]>(TEST_SOH_WITH_PRICES_CSV, { dynamicTyping: false });
+    const rawRows = parsed.data as unknown[][];
+    const detected = detectHeaderRow(rawRows);
+    expect(detected.headerRow).toBe(1);
+
+    const headers = extractHeaders(rawRows, detected.headerRow);
+    expect(detectImportModule(headers, 'Independant - SOH with Prices-04.12.2026.xlsx').module).toBe('soh');
+
+    const sohRes = runSohImport({
+      rawRows,
+      headerRow: detected.headerRow,
+      skipDescriptionRows: detected.skipDescriptionRows,
+      filename: 'Independant - SOH with Prices-04.12.2026.xlsx',
+      products: [],
+      locations: [],
+    });
+
+    expect(sohRes.rowsRead).toBe(4);
+    expect(sohRes.rowsOk).toBe(4);
+    expect(sohRes.rowsRejected).toBe(0);
+    expect(sohRes.snapshotDate).toBe('2026-12-04');
+    expect(sohRes.detectedMapping.sku).toBe('Item No.');
+    expect(sohRes.detectedMapping.stockOnHand).toBe('In Stock');
+    expect(sohRes.detectedMapping.barcode).toBe('Bar Code');
+    expect(sohRes.detectedMapping.listPrice).toBe('List Price');
+
+    // Leading zeros, barcodes, and list prices preserved on bootstrapped products
+    expect(sohRes.productsToUpsert[0].stdCode).toBe('04103101461');
+    expect(sohRes.productsToUpsert[0].barcode).toBe('4008496609314');
+    expect(sohRes.productsToUpsert[0].rrpIncVat).toBe(20);
+    expect(sohRes.productsToUpsert[1].stdCode).toBe('04103101461BU');
+    expect(sohRes.productsToUpsert[1].rrpIncVat).toBe(450);
+    expect(sohRes.snapshotPatches[3].onHand).toBe(1500);
+    expect(sohRes.locationsToCreate[0].code).toBe('MAIN-WH');
+  });
+
+  it('auto-selects the populated data sheet from a multi-sheet XLSX workbook', async () => {
+    const wb = XLSX.utils.book_new();
+    const coverSheet = XLSX.utils.aoa_to_sheet([['Report Title'], ['Generated Today']]);
+    const sohSheet = XLSX.utils.aoa_to_sheet([
+      ['#', 'Item No.', 'Item Description', 'Bar Code', 'In Stock', 'List Price'],
+      ['1', '04103101461', 'LONGLIFE AAA, BLI 10', '4008496609314', '25', '20'],
+      ['2', '04606945416', 'SIZE 13 HEARING AID BATTERIES', '96178225', '1500', '20'],
+    ]);
+    XLSX.utils.book_append_sheet(wb, coverSheet, 'Summary');
+    XLSX.utils.book_append_sheet(wb, sohSheet, 'SOH Data');
+
+    const buf = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+    const file = new File([buf], 'Independant - SOH with Prices-04.12.2026.xlsx', {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    });
+
+    const parsed = await parseSpreadsheetFile(file);
+    expect(parsed.sheetNames).toEqual(['Summary', 'SOH Data']);
+    expect(parsed.selectedSheet).toBe('SOH Data');
+    expect(parsed.headers).toContain('In Stock');
   });
 
   it('detects header rows, cleans #N/A, preserves leading zeros, resolves brand aliases, flags negative stock, and detects section categories', () => {
@@ -214,31 +290,20 @@ describe('generic importer engine', () => {
     expect(result.rowsOk).toBe(3);
     expect(result.rowsRejected).toBe(0);
 
-    // Leading zeros preserved on SKU & barcode
     expect(result.ordersToUpsert[0].productId).toBe('00841-KTL');
     expect(result.ordersToUpsert[0].orderDate).toBe('2026-12-01');
     expect(result.ordersToUpsert[0].grossSales).toBe(2097);
 
-    // Section header "." -> "Small Appliances" detected
     expect(result.detectedCategories).toContain('Small Appliances');
-
-    // Unknown brand "Solstice Living" queued for approval/merge
     expect(result.suggestedBrands).toContain('Solstice Living');
-
-    // Brand alias "BRAND ALPHA" and "alpha" resolved to "Brand Alpha"
     expect(result.previewRows[0].brandResolved).toBe('Brand Alpha');
     expect(result.previewRows[1].brandResolved).toBe('Brand Alpha');
-
-    // #N/A and negative stock warnings surfaced
     expect(result.warnings.some((w) => w.code === 'NA_VALUE')).toBe(true);
     expect(result.warnings.some((w) => w.code === 'NEGATIVE_STOCK')).toBe(true);
-
-    // Unmatched ID reported for "00999-FLK"
     expect(result.unmatchedIds.some((u) => u.channelSku === '00999-FLK')).toBe(true);
   });
 
-  it('bootstraps products and locations from SOH on an empty workspace and reports row-level validation errors', () => {
-    // SOH Upload on clean empty workspace: 3 valid rows + 1 invalid quantity row
+  it('bootstraps products and locations from SOH, supports Cost files without dates, and reports row-level validation errors', () => {
     const sohRows = Papa.parse<unknown[]>(TEST_SOH_CSV, { dynamicTyping: false }).data as unknown[][];
     const emptySohRes = runSohImport({
       rawRows: sohRows,
@@ -254,7 +319,6 @@ describe('generic importer engine', () => {
     expect(emptySohRes.locationsToCreate.length).toBeGreaterThanOrEqual(2);
     expect(emptySohRes.errorRows[0].sku).toBe('00999-BAD');
 
-    // Cost Upload: 2 valid rows + 1 invalid row
     const costRows = Papa.parse<unknown[]>(TEST_COST_CSV, { dynamicTyping: false }).data as unknown[][];
     const costRes = runCostHistoryImport({
       rawRows: costRows,
@@ -269,7 +333,22 @@ describe('generic importer engine', () => {
     expect(costRes.rowsRejected).toBe(1);
     expect(costRes.costRecords[0].cost).toBe(329.5);
 
-    // Returns Upload: 2 valid rows + 1 invalid row
+    // Flexible 2-column Cost file ("Item No.,Unit Cost") without Effective Date
+    const flexCostRows = Papa.parse<unknown[]>(TEST_FLEXIBLE_COST_CSV, { dynamicTyping: false }).data as unknown[][];
+    const flexDetected = detectHeaderRow(flexCostRows);
+    expect(flexDetected.headerRow).toBe(1);
+    const flexCostRes = runCostHistoryImport({
+      rawRows: flexCostRows,
+      headerRow: flexDetected.headerRow,
+      skipDescriptionRows: 0,
+      businessId: 'biz-test',
+      filename: 'supplier_costs_04.12.2026.csv',
+      products: [],
+    });
+    expect(flexCostRes.rowsOk).toBe(2);
+    expect(flexCostRes.costRecords[0].sku).toBe('04103101461');
+    expect(flexCostRes.costRecords[0].effectiveDate).toBe('2026-12-04');
+
     const retRows = Papa.parse<unknown[]>(TEST_RETURNS_CSV, { dynamicTyping: false }).data as unknown[][];
     const retRes = runReturnsImport({
       rawRows: retRows,

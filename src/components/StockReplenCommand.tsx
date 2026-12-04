@@ -26,8 +26,6 @@ import {
   Search,
   Upload,
 } from 'lucide-react';
-import * as XLSX from 'xlsx';
-import Papa from 'papaparse';
 import { useWorkspace } from '../lib/store';
 import {
   ComputedProductReplenRow,
@@ -38,7 +36,7 @@ import {
   formatZar,
   isSourceStale,
 } from '../lib/business-rules';
-import { runSohImport } from '../lib/importer';
+import { parseSpreadsheetFile, runSohImport } from '../lib/importer';
 import { exportRowsToCsv, exportRowsToXlsx } from '../lib/export';
 import { isReadOnlyRole } from '../lib/types';
 import { ProductThumbnail } from './ProductThumbnail';
@@ -246,30 +244,15 @@ export const StockReplenCommand: React.FC<StockReplenCommandProps> = ({ onOpenUp
     setNewViewName('');
   };
 
-  // Live SOH File Upload Handler (parses XLSX/CSV and commits via runSohImport + commitSohImport)
+  // Live SOH File Upload Handler (auto-detects sheet, headers, and columns via parseSpreadsheetFile + runSohImport)
   const handleSohFileUpload = async (file: File) => {
     try {
-      const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
-      let rawRows: unknown[][] = [];
-      if (ext === 'csv' || ext === 'tsv') {
-        const text = await file.text();
-        const res = Papa.parse<unknown[]>(text, {
-          header: false,
-          skipEmptyLines: true,
-          dynamicTyping: false,
-        });
-        rawRows = res.data;
-      } else {
-        const buf = await file.arrayBuffer();
-        const wb = XLSX.read(buf, { type: 'array', raw: false });
-        const sheet = wb.Sheets[wb.SheetNames[0]];
-        rawRows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, raw: false });
-      }
-
+      const parsed = await parseSpreadsheetFile(file);
       const sohRes = runSohImport({
-        rawRows,
-        headerRow: 1,
-        skipDescriptionRows: 0,
+        rawRows: parsed.rawRows,
+        headerRow: parsed.detectedHeaderRow,
+        skipDescriptionRows: parsed.suggestedSkipDescriptionRows,
+        filename: file.name,
         products: state.products,
         locations: state.locations,
       });
@@ -277,7 +260,7 @@ export const StockReplenCommand: React.FC<StockReplenCommandProps> = ({ onOpenUp
       if (sohRes.rowsOk === 0) {
         pushToast({
           title: 'No valid SOH rows found',
-          description: 'Include SKU, Stock On Hand, Warehouse, and Location columns.',
+          description: 'Could not auto-detect SKU and stock quantity columns. Open Data Imports to map columns manually.',
           variant: 'warning',
         });
         return;
@@ -285,6 +268,7 @@ export const StockReplenCommand: React.FC<StockReplenCommandProps> = ({ onOpenUp
 
       commitSohImport({
         filename: file.name,
+        snapshotDate: sohRes.snapshotDate,
         rowsRead: sohRes.rowsRead,
         rowsOk: sohRes.rowsOk,
         rowsRejected: sohRes.rowsRejected,

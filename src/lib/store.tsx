@@ -95,6 +95,7 @@ interface WorkspaceContextValue {
   ) => void;
   commitSohImport: (payload: {
     filename: string;
+    snapshotDate?: string;
     rowsRead: number;
     rowsOk: number;
     rowsRejected: number;
@@ -554,12 +555,22 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const commitSohImport: WorkspaceContextValue['commitSohImport'] = (payload) => {
     const nowIso = new Date().toISOString();
+    const effectiveSnapDate = payload.snapshotDate || nowIso.slice(0, 10);
     persistState((prev) => {
       const prodMap = new Map<string, Product>();
       prev.products.forEach((p) => prodMap.set(p.stdCode, p));
       payload.productsToUpsert.forEach((p) => {
-        if (!prodMap.has(p.stdCode)) {
+        const existing = prodMap.get(p.stdCode);
+        if (!existing) {
           prodMap.set(p.stdCode, p);
+        } else {
+          prodMap.set(p.stdCode, {
+            ...existing,
+            title: existing.title === existing.stdCode && p.title ? p.title : existing.title,
+            barcode: p.barcode || existing.barcode || null,
+            rrpIncVat: p.rrpIncVat > 0 ? p.rrpIncVat : existing.rrpIncVat,
+            cost: p.cost > 0 && existing.cost === 0 ? p.cost : existing.cost,
+          });
         }
       });
 
@@ -580,7 +591,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           snapMap.set(key, {
             ...existing,
             onHand: patch.onHand,
-            snapshotDate: nowIso.slice(0, 10),
+            snapshotDate: effectiveSnapDate,
           });
         } else {
           snapMap.set(key, {
@@ -591,7 +602,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             committed: 0,
             onOrder: 0,
             inbound: 0,
-            snapshotDate: nowIso.slice(0, 10),
+            snapshotDate: effectiveSnapDate,
           });
         }
       });
