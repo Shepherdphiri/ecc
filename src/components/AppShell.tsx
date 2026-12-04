@@ -2,36 +2,32 @@ import React, { useState } from 'react';
 import {
   BarChart3,
   Boxes,
-  CalendarRange,
   ClipboardList,
   Layers,
   LayoutDashboard,
   Menu,
   Moon,
-  PackageSearch,
   RotateCcw,
   Settings,
   ShieldCheck,
+  Sparkles,
   Sun,
-  Tag,
   Upload,
   X,
 } from 'lucide-react';
 import { useWorkspace } from '../lib/store';
-import type { UserRole } from '../lib/types';
+import { isPlatformOwnerRole, UserRole } from '../lib/types';
 
 export type NavPageId =
-  | 'overview'
-  | 'channels'
-  | 'products'
-  | 'inventory'
   | 'replenishment'
-  | 'pricing'
+  | 'overview'
+  | 'sales'
+  | 'inventory'
   | 'returns'
-  | 'listings'
-  | 'budgets'
   | 'imports'
-  | 'configuration';
+  | 'registry'
+  | 'configuration'
+  | 'setup';
 
 interface NavItem {
   id: NavPageId;
@@ -43,16 +39,14 @@ interface NavItem {
 
 export const NAV_ITEMS: NavItem[] = [
   { id: 'replenishment', label: 'Stock & Replen Command', section: 'Operations', implemented: true, icon: ClipboardList },
+  { id: 'inventory', label: 'Inventory & Cover', section: 'Operations', implemented: true, icon: Boxes },
   { id: 'overview', label: 'Executive Overview', section: 'Analytics', implemented: true, icon: LayoutDashboard },
-  { id: 'channels', label: 'Channel Performance', section: 'Analytics', implemented: false, icon: BarChart3 },
-  { id: 'products', label: 'Product Performance', section: 'Analytics', implemented: false, icon: PackageSearch },
-  { id: 'inventory', label: 'Inventory & Cover', section: 'Operations', implemented: false, icon: Boxes },
-  { id: 'pricing', label: 'Pricing & Promotions', section: 'Commercial', implemented: false, icon: Tag },
-  { id: 'returns', label: 'Returns & Quality', section: 'Commercial', implemented: false, icon: RotateCcw },
-  { id: 'listings', label: 'Listings Health', section: 'Commercial', implemented: false, icon: ShieldCheck },
-  { id: 'budgets', label: 'Budget & Forecast', section: 'Commercial', implemented: false, icon: CalendarRange },
-  { id: 'imports', label: 'Data Imports', section: 'Setup & Ingestion', implemented: true, icon: Upload },
-  { id: 'configuration', label: 'Configuration', section: 'Setup & Ingestion', implemented: true, icon: Settings },
+  { id: 'sales', label: 'Sales & Margin Analytics', section: 'Analytics', implemented: true, icon: BarChart3 },
+  { id: 'returns', label: 'Returns & Quality', section: 'Analytics', implemented: true, icon: RotateCcw },
+  { id: 'setup', label: 'Setup Wizard', section: 'Governance & Setup', implemented: true, icon: Sparkles },
+  { id: 'imports', label: 'Data Imports', section: 'Governance & Setup', implemented: true, icon: Upload },
+  { id: 'registry', label: 'Workbook & Registry', section: 'Governance & Setup', implemented: true, icon: ShieldCheck },
+  { id: 'configuration', label: 'Configuration', section: 'Governance & Setup', implemented: true, icon: Settings },
 ];
 
 interface AppShellProps {
@@ -76,6 +70,7 @@ export const AppShell: React.FC<AppShellProps> = ({
     toggleDarkMode,
     currentRole,
     setCurrentRole,
+    switchBusiness,
     filters,
     setFilters,
     toasts,
@@ -85,9 +80,10 @@ export const AppShell: React.FC<AppShellProps> = ({
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const activeNav = NAV_ITEMS.find((n) => n.id === activePage) ?? NAV_ITEMS[0];
-  const sections = ['Operations', 'Analytics', 'Commercial', 'Setup & Ingestion'];
+  const sections = ['Operations', 'Analytics', 'Governance & Setup'];
   const pendingSuggestions = state.brands.filter((b) => b.approvalStatus === 'suggested').length;
   const newCriticalBadge = state.previousCriticalProductIds?.length ?? 0;
+  const canSwitchTenant = isPlatformOwnerRole(currentRole);
 
   return (
     <div className="min-h-screen flex bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
@@ -243,16 +239,52 @@ export const AppShell: React.FC<AppShellProps> = ({
               </button>
             </div>
 
-            {/* Role Selector */}
+            {/* Business Tenant Scope Selector */}
+            <select
+              aria-label="Business tenant"
+              value={state.activeBusinessId}
+              disabled={!canSwitchTenant || (state.businesses ?? []).length === 0}
+              title={
+                canSwitchTenant
+                  ? 'Platform Owner: switch active business tenant'
+                  : 'Business-scoped RLS: tenant locked to active organization'
+              }
+              onChange={(e) => switchBusiness(e.target.value)}
+              className="hidden md:block px-2.5 py-1.5 text-xs font-medium bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md text-slate-700 dark:text-slate-200 disabled:opacity-75 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
+            >
+              {(state.businesses ?? []).length === 0 ? (
+                <option value="">No Business Profile</option>
+              ) : (
+                (state.businesses ?? []).map((biz) => (
+                  <option key={biz.id} value={biz.id}>
+                    {canSwitchTenant ? `Tenant: ${biz.name}` : `Org: ${biz.name}`}
+                  </option>
+                ))
+              )}
+            </select>
+
+            {((state.businesses ?? []).length === 0 || !state.onboardingCompleted) && (
+              <button
+                type="button"
+                onClick={() => onNavigate('setup')}
+                className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-md whitespace-nowrap shrink-0"
+              >
+                Setup Wizard
+              </button>
+            )}
+
+            {/* 5-Role SaaS Selector */}
             <select
               aria-label="User role"
               value={currentRole}
               onChange={(e) => setCurrentRole(e.target.value as UserRole)}
               className="hidden sm:block px-2.5 py-1.5 text-xs font-medium bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
             >
-              <option value="Admin">Role: Admin</option>
-              <option value="Ecom Admin">Role: Ecom Admin</option>
-              <option value="Viewer">Role: Viewer</option>
+              <option value="Platform Owner">Role: Platform Owner</option>
+              <option value="Business Owner">Role: Business Owner</option>
+              <option value="Manager">Role: Manager</option>
+              <option value="User">Role: User</option>
+              <option value="Read Only">Role: Read Only</option>
             </select>
 
             {/* Dark / Light Toggle */}

@@ -10,6 +10,7 @@ import {
 } from 'recharts';
 import { Layers, Save, X } from 'lucide-react';
 import { useWorkspace } from '../lib/store';
+import { isReadOnlyRole } from '../lib/types';
 import { ComputedProductReplenRow } from '../lib/replenishment-engine';
 import { adjustForVatDisplay, calculateYoYPercent, formatZar } from '../lib/business-rules';
 import { ProductThumbnail } from './ProductThumbnail';
@@ -34,7 +35,7 @@ export const ProductDrawer: React.FC<ProductDrawerProps> = ({
     pushToast,
   } = useWorkspace();
 
-  const isReadOnly = currentRole === 'Viewer';
+  const isReadOnly = isReadOnlyRole(currentRole);
   const [noteDraft, setNoteDraft] = useState('');
   const [overrideDcId, setOverrideDcId] = useState('');
   const [overrideQty, setOverrideQty] = useState('');
@@ -226,6 +227,47 @@ export const ProductDrawer: React.FC<ProductDrawerProps> = ({
               </div>
             </div>
           </div>
+
+          {/* Phase 6: Transparent Calculation Breakdown */}
+          <section className="border border-slate-200 dark:border-slate-800 rounded-lg p-4 space-y-2.5 bg-slate-50/70 dark:bg-slate-800/30">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold text-slate-900 dark:text-white">
+                How Suggested Order Was Calculated
+              </h3>
+              <span className="text-xs font-mono tabular-nums font-semibold text-blue-600 dark:text-blue-400">
+                Urgency: {row.urgency} · Suggested Value: {formatZar(row.suggestedOrderValue)}
+              </span>
+            </div>
+            <p className="text-xs font-mono text-slate-700 dark:text-slate-200">
+              {row.explanation.summaryText}
+            </p>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 text-[11px] text-slate-500 dark:text-slate-400">
+              <div>
+                Weeks Cover:{' '}
+                <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                  {row.weeksCover === 'no sales' ? 'No sales' : `${row.weeksCover}w`}
+                </span>
+              </div>
+              <div>
+                Lead Time ({row.leadTimeDays}d):{' '}
+                <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                  {row.leadTimeDemand}
+                </span>
+              </div>
+              <div>
+                Safety Stock:{' '}
+                <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                  {row.safetyStock}
+                </span>
+              </div>
+              <div>
+                Reorder Point:{' '}
+                <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                  {row.reorderPoint}
+                </span>
+              </div>
+            </div>
+          </section>
 
           {/* Monthly Sales History Chart */}
           <section className="border border-slate-200 dark:border-slate-800 rounded-lg p-4 space-y-3">

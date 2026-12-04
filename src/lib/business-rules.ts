@@ -209,6 +209,74 @@ export function isSourceStale(
   return { stale: ageDays > thresholdDays, ageDays };
 }
 
+export function calculateWeeksCover(daysCover: number | 'no sales'): number | 'no sales' {
+  if (daysCover === 'no sales') return 'no sales';
+  return Number((daysCover / 7).toFixed(1));
+}
+
+export function calculateLeadTimeDemand(dailyRos: number, leadTimeDays: number): number {
+  if (dailyRos <= 0 || leadTimeDays <= 0) return 0;
+  return Number((dailyRos * leadTimeDays).toFixed(2));
+}
+
+export function calculateSafetyStock(dailyRos: number, safetyStockDays: number): number {
+  if (dailyRos <= 0 || safetyStockDays <= 0) return 0;
+  return Number((dailyRos * safetyStockDays).toFixed(2));
+}
+
+export function calculateReorderPoint(leadTimeDemand: number, safetyStock: number): number {
+  return Number((Math.max(0, leadTimeDemand) + Math.max(0, safetyStock)).toFixed(2));
+}
+
+export type ReplenishmentUrgency = 'Critical' | 'Urgent' | 'Medium' | 'Healthy';
+
+export function getReplenishmentUrgency(params: {
+  daysCover: number | 'no sales';
+  leadTimeDays: number;
+  safetyStockDays: number;
+  replenishTriggerDays: number;
+  stockOnHand: number;
+  unitsInWindow: number;
+}): ReplenishmentUrgency {
+  if (params.stockOnHand <= 0 && params.unitsInWindow > 0) return 'Critical';
+  if (params.daysCover === 'no sales') return 'Healthy';
+  if (params.daysCover < params.leadTimeDays) return 'Critical';
+  if (params.daysCover < params.leadTimeDays + params.safetyStockDays) return 'Urgent';
+  if (params.daysCover < params.replenishTriggerDays) return 'Medium';
+  return 'Healthy';
+}
+
+export interface ReplenishmentExplanation {
+  currentStock: number;
+  averageSalesPerDay: number;
+  daysCover: number | 'no sales';
+  leadTimeDays: number;
+  leadTimeDemand: number;
+  safetyStock: number;
+  reorderPoint: number;
+  targetCoverDays: number;
+  suggestedOrder: number;
+  summaryText: string;
+}
+
+export function buildReplenishmentExplanation(
+  params: Omit<ReplenishmentExplanation, 'summaryText'>
+): ReplenishmentExplanation {
+  const coverTxt = params.daysCover === 'no sales' ? 'No sales' : `${params.daysCover}`;
+  const summaryText = `Current Stock: ${params.currentStock} · Average Sales Per Day: ${params.averageSalesPerDay} · Days Cover: ${coverTxt} · Target Cover: ${params.targetCoverDays} · Suggested Order: ${params.suggestedOrder}`;
+  return { ...params, summaryText };
+}
+
+export function calculateFormulaVariancePct(
+  appResult: number,
+  workbookResult: number
+): number {
+  if (workbookResult === 0) {
+    return appResult === 0 ? 0 : 100;
+  }
+  return Number((Math.abs((appResult - workbookResult) / workbookResult) * 100).toFixed(4));
+}
+
 export function formatZar(
   amount: number,
   options?: { compact?: boolean; decimals?: number }

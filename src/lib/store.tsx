@@ -1,14 +1,20 @@
 import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
 import {
+  AlertRecord,
   AppSettings,
   AttributeDefinition,
+  AuditLogRecord,
   Brand,
+  BusinessTenant,
   Category,
   Channel,
+  CostHistoryRecord,
   GlobalFilters,
   ImportRun,
   ImportTemplate,
   Location,
+  Product,
+  ReturnRecord,
   SalesOrder,
   SavedFilterView,
   SourceFreshness,
@@ -16,8 +22,14 @@ import {
   UserRole,
   WorkspaceState,
 } from './types';
-import { createDemoWorkspaceState } from './demo-seed';
+import { createEmptyWorkspaceState } from './workspace-defaults';
 import { computeStockReplenCommand } from './replenishment-engine';
+import {
+  clearBusinessDataInSupabase,
+  fetchWorkspaceFromSupabase,
+  isSupabaseConfigured,
+  syncBusinessProfileToSupabase,
+} from './supabase';
 
 export interface ToastMessage {
   id: string;
@@ -40,6 +52,18 @@ interface WorkspaceContextValue {
   toasts: ToastMessage[];
   pushToast: (toast: Omit<ToastMessage, 'id'>) => void;
   dismissToast: (id: string) => void;
+  // Business Profile & Onboarding
+  createBusinessProfile: (payload: {
+    name: string;
+    code?: string;
+    currency: string;
+    timezone: string;
+    vatRate: number;
+    fiscalYearStartMonth: number;
+    targetCoverDays?: number;
+    defaultLeadTimeDays?: number;
+  }) => BusinessTenant;
+  completeOnboarding: () => void;
   // Configuration mutations
   saveBrand: (brand: Brand) => void;
   deleteBrand: (id: string) => void;
@@ -69,6 +93,15 @@ interface WorkspaceContextValue {
     sourceKey: SourceFreshness['sourceKey'],
     snapshotPatches: Array<{ productId: string; locationId: string; onHand?: number; inbound?: number; onOrder?: number }>
   ) => void;
+  commitSohImport: (payload: {
+    filename: string;
+    rowsRead: number;
+    rowsOk: number;
+    rowsRejected: number;
+    productsToUpsert: Product[];
+    locationsToCreate: Location[];
+    snapshotPatches: Array<{ productId: string; locationId: string; onHand: number; description: string }>;
+  }) => void;
   // Importer mutations
   saveImportTemplate: (template: ImportTemplate) => void;
   commitSalesImport: (payload: {
@@ -80,22 +113,41 @@ interface WorkspaceContextValue {
     rowsRejected: number;
     errors: ImportRun['errors'];
     ordersToUpsert: SalesOrder[];
+    productsToUpsert?: Product[];
     suggestedBrands: string[];
     detectedCategories: string[];
     unmatchedIds: Array<{ channelSku: string; externalId: string | null; productTitle: string }>;
   }) => void;
   resolveUnmatchedId: (unmatchedId: string, targetProductStdCode: string) => void;
-  resetDemoData: () => Promise<void>;
+  // Multi-tenant & Phase 4/8/9 additions
+  switchBusiness: (businessId: string) => void;
+  commitCostImport: (payload: {
+    filename: string;
+    rowsRead: number;
+    rowsOk: number;
+    rowsRejected: number;
+    costRecords: CostHistoryRecord[];
+  }) => void;
+  commitReturnsImport: (payload: {
+    filename: string;
+    rowsRead: number;
+    rowsOk: number;
+    rowsRejected: number;
+    returnsToUpsert: ReturnRecord[];
+  }) => void;
+  acknowledgeAlert: (alertId: string) => void;
+  updateWorkbookBenchmark: (metricName: string, workbookValue: number) => void;
+  clearBusinessData: () => Promise<void>;
 }
 
 const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
 
 export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [state, setState] = useState<WorkspaceState>(() => createDemoWorkspaceState());
+  const [state, setState] = useState<WorkspaceState>(() => createEmptyWorkspaceState());
   const [loading, setLoading] = useState<boolean>(true);
   const [vatMode, setVatMode] = useState<'INC' | 'EX'>('INC');
   const [darkMode, setDarkMode] = useState<boolean>(false);
-  const [currentRole, setCurrentRole] = useState<UserRole>('Admin');
+  const [currentRole, setCurrentRole] = useState<UserRole>('Business Owner');
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [filters, setFilters] = useState<GlobalFilters>({
     datePreset: 'FYTD',
@@ -127,19 +179,29 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   useEffect(() => {
     let cancelled = false;
-    fetch('/api/workspace')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (!cancelled && data && Array.isArray(data.brands)) {
-          setState(data);
+    const loadWorkspace = async () => {
+      try {
+        if (isSupabaseConfigured) {
+          const sbState = await fetchWorkspaceFromSupabase();
+          if (!cancelled && sbState) {
+            setState(sbState);
+            return;
+          }
         }
-      })
-      .catch(() => {
-        // Keep seeded state on offline/boot race
-      })
-      .finally(() => {
+        const res = await fetch('/api/workspace');
+        if (res.ok) {
+          const data = (await res.json()) as WorkspaceState;
+          if (!cancelled && data && Array.isArray(data.brands)) {
+            setState(data);
+          }
+        }
+      } catch {
+        // Keep clean empty state if server is unreachable
+      } finally {
         if (!cancelled) setLoading(false);
-      });
+      }
+    };
+    void loadWorkspace();
     return () => {
       cancelled = true;
     };
@@ -153,13 +215,84 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(next),
       }).catch(() => {
-        // Silent background sync fallback
+        // Background server sync
       });
       return next;
     });
   }, []);
 
   const toggleDarkMode = () => setDarkMode((d) => !d);
+
+  const createBusinessProfile: WorkspaceContextValue['createBusinessProfile'] = (payload) => {
+    const cleanCode =
+      payload.code?.trim().toUpperCase() ||
+      payload.name
+        .trim()
+        .toUpperCase()
+        .replace(/[^A-Z0-9]/g, '')
+        .slice(0, 6) ||
+      'BIZ';
+    const newBiz: BusinessTenant = {
+      id: typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `biz-${Date.now()}`,
+      code: cleanCode,
+      name: payload.name.trim(),
+      currency: payload.currency || 'ZAR',
+      timezone: payload.timezone || 'Africa/Johannesburg',
+      vatRate: payload.vatRate,
+      fiscalYearStartMonth: payload.fiscalYearStartMonth,
+      active: true,
+    };
+
+    const nowIso = new Date().toISOString();
+    persistState((prev) => {
+      const existingIdx = prev.businesses.findIndex((b) => b.id === prev.activeBusinessId);
+      const nextBusinesses =
+        existingIdx >= 0
+          ? prev.businesses.map((b, i) => (i === existingIdx ? { ...newBiz, id: b.id } : b))
+          : [...prev.businesses, newBiz];
+      const activeId = existingIdx >= 0 ? prev.businesses[existingIdx].id : newBiz.id;
+
+      const audit: AuditLogRecord = {
+        id: `aud-${Date.now()}`,
+        businessId: activeId,
+        actorRole: currentRole,
+        action: 'CREATE_BUSINESS_PROFILE',
+        entityType: 'Business',
+        entityId: activeId,
+        details: `Business profile "${newBiz.name}" (${newBiz.currency}, ${newBiz.timezone}) configured`,
+        createdAt: nowIso,
+      };
+
+      return {
+        ...prev,
+        activeBusinessId: activeId,
+        businesses: nextBusinesses,
+        settings: {
+          ...prev.settings,
+          currency: newBiz.currency,
+          timezone: newBiz.timezone,
+          vatRate: newBiz.vatRate,
+          fiscalYearStartMonth: payload.fiscalYearStartMonth,
+          targetCoverDays: payload.targetCoverDays ?? prev.settings.targetCoverDays,
+          defaultLeadTimeDays: payload.defaultLeadTimeDays ?? prev.settings.defaultLeadTimeDays,
+        },
+        auditLogs: [audit, ...(prev.auditLogs ?? [])],
+      };
+    });
+
+    void syncBusinessProfileToSupabase(newBiz);
+    pushToast({
+      title: 'Business profile saved',
+      description: `${newBiz.name} (${newBiz.currency})`,
+      variant: 'success',
+    });
+    return newBiz;
+  };
+
+  const completeOnboarding = () => {
+    persistState((prev) => ({ ...prev, onboardingCompleted: true }));
+    pushToast({ title: 'Setup completed', description: 'Live dashboards are active.', variant: 'success' });
+  };
 
   const saveBrand = (brand: Brand) => {
     persistState((prev) => {
@@ -314,8 +447,8 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   const commitSalesImport: WorkspaceContextValue['commitSalesImport'] = (payload) => {
+    const nowIso = new Date().toISOString();
     persistState((prev) => {
-      // Idempotent order upserts by (orderId, productId, channelId)
       const orderMap = new Map<string, SalesOrder>();
       for (const existing of prev.orders) {
         orderMap.set(`${existing.orderId}::${existing.productId}::${existing.channelId}`, existing);
@@ -324,7 +457,15 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         orderMap.set(`${incoming.orderId}::${incoming.productId}::${incoming.channelId}`, incoming);
       }
 
-      // Queue any newly discovered unknown brands as suggested brands
+      // Bootstrap any new valid SKUs discovered in sales uploads
+      const prodMap = new Map<string, Product>();
+      prev.products.forEach((p) => prodMap.set(p.stdCode, p));
+      (payload.productsToUpsert ?? []).forEach((np) => {
+        if (!prodMap.has(np.stdCode)) {
+          prodMap.set(np.stdCode, np);
+        }
+      });
+
       const existingNamesAndAliases = new Set(
         prev.brands.flatMap((b) => [b.name.toLowerCase(), ...b.aliases.map((a) => a.toLowerCase())])
       );
@@ -340,7 +481,6 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           discoveredInFile: payload.filename,
         }));
 
-      // Auto-create categories discovered from section-header rows
       const existingCatNames = new Set(prev.categories.map((c) => c.name.toLowerCase()));
       const newCategories: Category[] = payload.detectedCategories
         .filter((name) => !existingCatNames.has(name.toLowerCase()))
@@ -351,7 +491,6 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           source: 'import',
         }));
 
-      // Queue unmatched IDs
       const existingUnmatched = new Set(
         prev.unmatchedChannelIds.map((u) => `${u.channelId}:${u.channelSku}`)
       );
@@ -366,7 +505,6 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           seenInFile: payload.filename,
         }));
 
-      const nowIso = new Date().toISOString();
       const newRun: ImportRun = {
         id: `run-${Date.now()}`,
         templateId: payload.templateId,
@@ -380,24 +518,127 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         createdAt: nowIso,
       };
 
+      const audit: AuditLogRecord = {
+        id: `aud-${Date.now()}`,
+        businessId: prev.activeBusinessId,
+        actorRole: currentRole,
+        action: 'SALES_UPLOAD',
+        entityType: 'SalesOrder',
+        entityId: newRun.id,
+        details: `Imported ${payload.rowsOk} sales rows from ${payload.filename}`,
+        createdAt: nowIso,
+      };
+
       return {
         ...prev,
+        products: Array.from(prodMap.values()),
         orders: Array.from(orderMap.values()),
         brands: [...prev.brands, ...newSuggestedBrands],
         categories: [...prev.categories, ...newCategories],
         unmatchedChannelIds: [...prev.unmatchedChannelIds, ...newUnmatched],
         importRuns: [newRun, ...prev.importRuns],
+        auditLogs: [audit, ...(prev.auditLogs ?? [])],
         sourceFreshness: prev.sourceFreshness.map((sf) =>
           sf.sourceKey === 'Sales_History'
-            ? { ...sf, lastUpdated: nowIso, rowCount: sf.rowCount + payload.rowsOk }
+            ? { ...sf, lastUpdated: nowIso, rowCount: orderMap.size }
             : sf
         ),
       };
     });
     pushToast({
-      title: 'Import committed',
+      title: 'Sales import committed',
       description: `${payload.rowsOk} rows upserted from ${payload.filename}`,
       variant: 'success',
+    });
+  };
+
+  const commitSohImport: WorkspaceContextValue['commitSohImport'] = (payload) => {
+    const nowIso = new Date().toISOString();
+    persistState((prev) => {
+      const prodMap = new Map<string, Product>();
+      prev.products.forEach((p) => prodMap.set(p.stdCode, p));
+      payload.productsToUpsert.forEach((p) => {
+        if (!prodMap.has(p.stdCode)) {
+          prodMap.set(p.stdCode, p);
+        }
+      });
+
+      const locMap = new Map<string, Location>();
+      prev.locations.forEach((l) => locMap.set(l.id, l));
+      payload.locationsToCreate.forEach((l) => {
+        if (!locMap.has(l.id)) {
+          locMap.set(l.id, l);
+        }
+      });
+
+      const snapMap = new Map<string, StockSnapshot>();
+      prev.stockSnapshots.forEach((s) => snapMap.set(`${s.productId}::${s.locationId}`, s));
+      payload.snapshotPatches.forEach((patch) => {
+        const key = `${patch.productId}::${patch.locationId}`;
+        const existing = snapMap.get(key);
+        if (existing) {
+          snapMap.set(key, {
+            ...existing,
+            onHand: patch.onHand,
+            snapshotDate: nowIso.slice(0, 10),
+          });
+        } else {
+          snapMap.set(key, {
+            id: `stk-${patch.productId}-${patch.locationId}-${Date.now()}`,
+            productId: patch.productId,
+            locationId: patch.locationId,
+            onHand: patch.onHand,
+            committed: 0,
+            onOrder: 0,
+            inbound: 0,
+            snapshotDate: nowIso.slice(0, 10),
+          });
+        }
+      });
+
+      const run: ImportRun = {
+        id: `run-soh-${Date.now()}`,
+        templateId: null,
+        type: 'soh_master',
+        filename: payload.filename,
+        rowsRead: payload.rowsRead,
+        rowsOk: payload.rowsOk,
+        rowsRejected: payload.rowsRejected,
+        errors: [],
+        dryRun: false,
+        createdAt: nowIso,
+      };
+
+      const audit: AuditLogRecord = {
+        id: `aud-${Date.now()}`,
+        businessId: prev.activeBusinessId,
+        actorRole: currentRole,
+        action: 'SOH_UPLOAD',
+        entityType: 'StockSnapshot',
+        entityId: run.id,
+        details: `Upserted ${payload.rowsOk} SOH snapshots (${payload.productsToUpsert.length} products) from ${payload.filename}`,
+        createdAt: nowIso,
+      };
+
+      return {
+        ...prev,
+        products: Array.from(prodMap.values()),
+        locations: Array.from(locMap.values()),
+        stockSnapshots: Array.from(snapMap.values()),
+        importRuns: [run, ...prev.importRuns],
+        auditLogs: [audit, ...(prev.auditLogs ?? [])],
+        sourceFreshness: prev.sourceFreshness.map((sf) =>
+          sf.sourceKey === 'SOH'
+            ? { ...sf, lastUpdated: nowIso, rowCount: snapMap.size }
+            : sf
+        ),
+      };
+    });
+
+    pushToast({
+      title: 'SOH inventory imported',
+      description: `${payload.rowsOk} stock rows processed from ${payload.filename}`,
+      variant: payload.rowsRejected > 0 ? 'warning' : 'success',
     });
   };
 
@@ -539,17 +780,36 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     snapshotPatches
   ) => {
     const prevSummary = computeStockReplenCommand(state);
-    const prevCriticalIds = prevSummary.rows
-      .filter((r) => r.coverStatus === 'critical')
-      .map((r) => r.stdCode);
+    const prevCriticalIds = prevSummary.canGenerateRecommendations
+      ? prevSummary.rows
+          .filter((r) => r.coverStatus === 'critical')
+          .map((r) => r.stdCode)
+      : [];
 
     const nowIso = new Date().toISOString();
 
     const applyPatches = (base: WorkspaceState): WorkspaceState => {
+      const prodMap = new Map<string, Product>();
+      base.products.forEach((p) => prodMap.set(p.stdCode, p));
+
       const snapMap = new Map<string, StockSnapshot>();
       base.stockSnapshots.forEach((s) => snapMap.set(`${s.productId}::${s.locationId}`, s));
 
       snapshotPatches.forEach((patch) => {
+        if (!prodMap.has(patch.productId)) {
+          prodMap.set(patch.productId, {
+            stdCode: patch.productId,
+            title: patch.productId,
+            brandId: '',
+            categoryId: '',
+            status: 'Active',
+            cost: 0,
+            rrpIncVat: 0,
+            packSize: 1,
+            barcode: null,
+            attributes: {},
+          });
+        }
         const key = `${patch.productId}::${patch.locationId}`;
         const existing = snapMap.get(key);
         if (existing) {
@@ -576,12 +836,13 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       const nextFreshness = base.sourceFreshness.map((sf) =>
         sf.sourceKey === sourceKey
-          ? { ...sf, lastUpdated: nowIso, rowCount: snapshotPatches.length || sf.rowCount }
+          ? { ...sf, lastUpdated: nowIso, rowCount: snapMap.size }
           : sf
       );
 
       return {
         ...base,
+        products: Array.from(prodMap.values()),
         stockSnapshots: Array.from(snapMap.values()),
         sourceFreshness: nextFreshness,
         previousCriticalProductIds: prevCriticalIds,
@@ -590,7 +851,9 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     const previewCandidate = applyPatches(state);
     const recomputed = computeStockReplenCommand(previewCandidate);
-    const newCritCount = recomputed.newCriticalProductIds.length;
+    const newCritCount = recomputed.canGenerateRecommendations
+      ? recomputed.newCriticalProductIds.length
+      : 0;
 
     persistState((prev) => applyPatches(prev));
 
@@ -603,19 +866,200 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     } else {
       pushToast({
         title: `${sourceKey} feed refreshed`,
-        description: 'Cover and replenishment suggestions recalculated.',
+        description: 'Stock snapshots updated from uploaded file.',
         variant: 'success',
       });
     }
   };
 
-  const resetDemoData = async () => {
+  const switchBusiness = (businessId: string) => {
+    persistState((prev) => {
+      const target = prev.businesses.find((b) => b.id === businessId);
+      if (!target) return prev;
+      const audit: AuditLogRecord = {
+        id: `aud-${Date.now()}`,
+        businessId,
+        actorRole: currentRole,
+        action: 'SWITCH_BUSINESS_TENANT',
+        entityType: 'Business',
+        entityId: businessId,
+        details: `Switched active tenant workspace to ${target.name}`,
+        createdAt: new Date().toISOString(),
+      };
+      return {
+        ...prev,
+        activeBusinessId: businessId,
+        auditLogs: [audit, ...(prev.auditLogs ?? [])],
+      };
+    });
+    pushToast({ title: 'Active business switched', variant: 'info' });
+  };
+
+  const commitCostImport: WorkspaceContextValue['commitCostImport'] = (payload) => {
+    const nowIso = new Date().toISOString();
+    persistState((prev) => {
+      const latestBySku = new Map<string, CostHistoryRecord>();
+      payload.costRecords.forEach((cr) => {
+        const cur = latestBySku.get(cr.sku);
+        if (!cur || cr.effectiveDate >= cur.effectiveDate) {
+          latestBySku.set(cr.sku, cr);
+        }
+      });
+
+      const prodMap = new Map<string, Product>();
+      prev.products.forEach((p) => {
+        const newest = latestBySku.get(p.stdCode);
+        prodMap.set(p.stdCode, newest ? { ...p, cost: newest.cost } : p);
+      });
+      latestBySku.forEach((cr, sku) => {
+        if (!prodMap.has(sku)) {
+          prodMap.set(sku, {
+            stdCode: sku,
+            title: sku,
+            brandId: '',
+            categoryId: '',
+            status: 'Active',
+            cost: cr.cost,
+            rrpIncVat: 0,
+            packSize: 1,
+            barcode: null,
+            attributes: {},
+          });
+        }
+      });
+
+      const run: ImportRun = {
+        id: `run-cost-${Date.now()}`,
+        templateId: null,
+        type: 'cost_history',
+        filename: payload.filename,
+        rowsRead: payload.rowsRead,
+        rowsOk: payload.rowsOk,
+        rowsRejected: payload.rowsRejected,
+        errors: [],
+        dryRun: false,
+        createdAt: nowIso,
+      };
+
+      const audit: AuditLogRecord = {
+        id: `aud-${Date.now()}`,
+        businessId: prev.activeBusinessId,
+        actorRole: currentRole,
+        action: 'COST_UPLOAD',
+        entityType: 'CostHistory',
+        entityId: run.id,
+        details: `Updated ${payload.rowsOk} SKU costs from ${payload.filename}`,
+        createdAt: nowIso,
+      };
+
+      return {
+        ...prev,
+        products: Array.from(prodMap.values()),
+        costHistory: [...payload.costRecords, ...(prev.costHistory ?? [])],
+        importRuns: [run, ...prev.importRuns],
+        auditLogs: [audit, ...(prev.auditLogs ?? [])],
+      };
+    });
+    pushToast({
+      title: 'Cost history imported',
+      description: `${payload.rowsOk} SKU costs updated (${payload.rowsRejected} rejected)`,
+      variant: payload.rowsRejected > 0 ? 'warning' : 'success',
+    });
+  };
+
+  const commitReturnsImport: WorkspaceContextValue['commitReturnsImport'] = (payload) => {
+    const nowIso = new Date().toISOString();
+    persistState((prev) => {
+      const map = new Map<string, ReturnRecord>();
+      prev.returns.forEach((r) => map.set(r.rrn, r));
+      payload.returnsToUpsert.forEach((r) => map.set(r.rrn, r));
+
+      const run: ImportRun = {
+        id: `run-ret-${Date.now()}`,
+        templateId: null,
+        type: 'returns',
+        filename: payload.filename,
+        rowsRead: payload.rowsRead,
+        rowsOk: payload.rowsOk,
+        rowsRejected: payload.rowsRejected,
+        errors: [],
+        dryRun: false,
+        createdAt: nowIso,
+      };
+
+      const newAlerts: AlertRecord[] = payload.returnsToUpsert.slice(0, 5).map((r, i) => ({
+        id: `alt-ret-${Date.now()}-${i}`,
+        businessId: prev.activeBusinessId,
+        sku: r.productId,
+        severity: 'Warning',
+        category: 'returns',
+        title: `Return logged on ${r.productId}`,
+        message: `${r.qtyAccepted} units returned · Reason: ${r.reason}`,
+        acknowledged: false,
+        createdAt: nowIso,
+      }));
+
+      const audit: AuditLogRecord = {
+        id: `aud-${Date.now()}`,
+        businessId: prev.activeBusinessId,
+        actorRole: currentRole,
+        action: 'RETURNS_UPLOAD',
+        entityType: 'Return',
+        entityId: run.id,
+        details: `Imported ${payload.rowsOk} returns from ${payload.filename}`,
+        createdAt: nowIso,
+      };
+
+      return {
+        ...prev,
+        returns: Array.from(map.values()),
+        importRuns: [run, ...prev.importRuns],
+        alerts: [...newAlerts, ...(prev.alerts ?? [])],
+        auditLogs: [audit, ...(prev.auditLogs ?? [])],
+      };
+    });
+    pushToast({
+      title: 'Returns imported',
+      description: `${payload.rowsOk} returns imported (${payload.rowsRejected} rejected)`,
+      variant: payload.rowsRejected > 0 ? 'warning' : 'success',
+    });
+  };
+
+  const acknowledgeAlert = (alertId: string) => {
+    persistState((prev) => ({
+      ...prev,
+      alerts: (prev.alerts ?? []).map((a) =>
+        a.id === alertId ? { ...a, acknowledged: true } : a
+      ),
+    }));
+  };
+
+  const updateWorkbookBenchmark = (metricName: string, workbookValue: number) => {
+    persistState((prev) => ({
+      ...prev,
+      workbookBenchmarks: {
+        ...(prev.workbookBenchmarks ?? {}),
+        [metricName]: workbookValue,
+      },
+    }));
+  };
+
+  const clearBusinessData = async () => {
+    if (state.activeBusinessId) {
+      await clearBusinessDataInSupabase(state.activeBusinessId);
+    }
     const res = await fetch('/api/workspace/reset', { method: 'POST' });
     if (res.ok) {
       const fresh = (await res.json()) as WorkspaceState;
       setState(fresh);
-      pushToast({ title: 'Demo workspace reset', variant: 'info' });
+    } else {
+      setState(createEmptyWorkspaceState());
     }
+    pushToast({
+      title: 'Workspace cleared',
+      description: 'All operational data removed; ready for fresh uploads.',
+      variant: 'info',
+    });
   };
 
   return (
@@ -634,6 +1078,8 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         toasts,
         pushToast,
         dismissToast,
+        createBusinessProfile,
+        completeOnboarding,
         saveBrand,
         deleteBrand,
         approveSuggestedBrand,
@@ -653,10 +1099,16 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         saveFilterView,
         deleteFilterView,
         refreshStockFeed,
+        commitSohImport,
         saveImportTemplate,
         commitSalesImport,
         resolveUnmatchedId,
-        resetDemoData,
+        switchBusiness,
+        commitCostImport,
+        commitReturnsImport,
+        acknowledgeAlert,
+        updateWorkbookBenchmark,
+        clearBusinessData,
       }}
     >
       {children}

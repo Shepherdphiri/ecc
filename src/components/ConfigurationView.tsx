@@ -17,6 +17,7 @@ import {
   ChannelType,
   Location,
   LocationType,
+  isReadOnlyRole,
 } from '../lib/types';
 
 type ConfigTab =
@@ -44,11 +45,11 @@ export const ConfigurationView: React.FC = () => {
     saveAttribute,
     deleteAttribute,
     updateSettings,
-    resetDemoData,
+    clearBusinessData,
     pushToast,
   } = useWorkspace();
 
-  const isReadOnly = currentRole === 'Viewer';
+  const isReadOnly = isReadOnlyRole(currentRole);
   const [activeTab, setActiveTab] = useState<ConfigTab>('brands');
 
   // Brand form state
@@ -259,12 +260,12 @@ export const ConfigurationView: React.FC = () => {
 
         <button
           type="button"
-          onClick={() => resetDemoData()}
+          onClick={() => void clearBusinessData()}
           disabled={isReadOnly}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-700 dark:text-red-300 bg-white dark:bg-slate-900 border border-red-200 dark:border-red-900 rounded-md hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50 whitespace-nowrap shrink-0"
         >
           <RotateCcw className="w-3.5 h-3.5" />
-          Reset Demo Seed
+          Clear Business Data
         </button>
       </div>
 
@@ -293,7 +294,7 @@ export const ConfigurationView: React.FC = () => {
 
       {isReadOnly && (
         <div className="px-4 py-2.5 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 rounded-lg text-xs text-amber-800 dark:text-amber-300">
-          Viewer role is active — switch role to Admin or Ecom Admin in the top bar to modify configuration.
+          Read Only role is active — switch role to Platform Owner, Business Owner, or Manager in the top bar to modify configuration.
         </div>
       )}
 
@@ -388,7 +389,7 @@ export const ConfigurationView: React.FC = () => {
                   required
                   value={brandName}
                   onChange={(e) => setBrandName(e.target.value)}
-                  placeholder="e.g. Kestrel Home"
+                  placeholder="e.g. Brand Name"
                   className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md"
                 />
               </div>
@@ -400,7 +401,7 @@ export const ConfigurationView: React.FC = () => {
                   type="text"
                   value={brandAliases}
                   onChange={(e) => setBrandAliases(e.target.value)}
-                  placeholder="e.g. KESTREL HOME, Kestrel"
+                  placeholder="e.g. BRAND ALIAS, Brand Alias"
                   className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md"
                 />
               </div>
@@ -1202,6 +1203,44 @@ export const ConfigurationView: React.FC = () => {
                   setSettingsDraft((s) => ({
                     ...s,
                     hardCoverCapDays: Number(e.target.value),
+                  }))
+                }
+                className="w-full px-3 py-2 text-sm font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                Default Lead Time (Days)
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={90}
+                value={settingsDraft.defaultLeadTimeDays}
+                onChange={(e) =>
+                  setSettingsDraft((s) => ({
+                    ...s,
+                    defaultLeadTimeDays: Number(e.target.value),
+                  }))
+                }
+                className="w-full px-3 py-2 text-sm font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                Safety Stock Buffer (Days)
+              </label>
+              <input
+                type="number"
+                min={0}
+                max={90}
+                value={settingsDraft.safetyStockDays}
+                onChange={(e) =>
+                  setSettingsDraft((s) => ({
+                    ...s,
+                    safetyStockDays: Number(e.target.value),
                   }))
                 }
                 className="w-full px-3 py-2 text-sm font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md"

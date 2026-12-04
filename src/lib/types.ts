@@ -1,6 +1,30 @@
 import { z } from 'zod';
 
-export type UserRole = 'Admin' | 'Ecom Admin' | 'Viewer';
+export type UserRole =
+  | 'Platform Owner'
+  | 'Business Owner'
+  | 'Manager'
+  | 'User'
+  | 'Read Only';
+
+export function isReadOnlyRole(role: UserRole): boolean {
+  return role === 'Read Only';
+}
+
+export function isPlatformOwnerRole(role: UserRole): boolean {
+  return role === 'Platform Owner';
+}
+
+export interface BusinessTenant {
+  id: string;
+  code: string;
+  name: string;
+  currency: string;
+  timezone: string;
+  vatRate: number;
+  fiscalYearStartMonth?: number;
+  active: boolean;
+}
 
 export const ChannelTypeSchema = z.enum([
   'marketplace',
@@ -95,6 +119,8 @@ export const AppSettingsSchema = z.object({
   replenishTriggerDays: z.number().int().min(1).max(365).default(30),
   hardCoverCapDays: z.number().int().min(1).max(365).default(35),
   salesWindowDays: z.union([z.literal(30), z.literal(60), z.literal(90)]).default(30),
+  defaultLeadTimeDays: z.number().int().min(1).max(90).default(7),
+  safetyStockDays: z.number().int().min(0).max(90).default(5),
   lowCoverAlertDays: z.number().int().min(1).max(180).default(7),
   marginWarningPct: z.number().min(0).max(100).default(15),
   staleSourceThresholdDays: z.number().int().min(1).max(90).default(2),
@@ -273,7 +299,42 @@ export interface ImportRun {
   createdAt: string;
 }
 
+export interface CostHistoryRecord {
+  id: string;
+  businessId: string;
+  sku: string;
+  cost: number;
+  effectiveDate: string; // YYYY-MM-DD
+  sourceFilename?: string;
+}
+
+export interface AlertRecord {
+  id: string;
+  businessId: string;
+  sku?: string;
+  severity: 'Critical' | 'Warning' | 'Info';
+  category: string;
+  title: string;
+  message: string;
+  acknowledged: boolean;
+  createdAt: string;
+}
+
+export interface AuditLogRecord {
+  id: string;
+  businessId: string;
+  actorRole: UserRole;
+  action: string;
+  entityType: string;
+  entityId: string;
+  details: string;
+  createdAt: string;
+}
+
 export interface WorkspaceState {
+  activeBusinessId: string;
+  onboardingCompleted?: boolean;
+  businesses: BusinessTenant[];
   brands: Brand[];
   categories: Category[];
   channels: Channel[];
@@ -281,6 +342,7 @@ export interface WorkspaceState {
   attributes: AttributeDefinition[];
   settings: AppSettings;
   products: Product[];
+  costHistory: CostHistoryRecord[];
   bundleComponents: BundleComponent[];
   listings: ChannelListing[];
   orders: SalesOrder[];
@@ -295,6 +357,9 @@ export interface WorkspaceState {
   budgets: Budget[];
   importTemplates: ImportTemplate[];
   importRuns: ImportRun[];
+  alerts: AlertRecord[];
+  auditLogs: AuditLogRecord[];
+  workbookBenchmarks: Record<string, number>;
   unmatchedChannelIds: Array<{
     id: string;
     channelId: string;

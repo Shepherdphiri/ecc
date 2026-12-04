@@ -1,13 +1,21 @@
 import {
+  buildReplenishmentExplanation,
   calculateDaysCover,
+  calculateLeadTimeDemand,
   calculateMissedSalesRisk,
   calculateRateOfSale,
+  calculateReorderPoint,
+  calculateSafetyStock,
   calculateSuggestedReplenQty,
+  calculateWeeksCover,
   classifyAbcPareto,
   getCoverStatus,
+  getReplenishmentUrgency,
   isActiveStatus,
   isRevenueOrder,
   CoverStatus,
+  ReplenishmentExplanation,
+  ReplenishmentUrgency,
 } from './business-rules';
 import { Location, WorkspaceState } from './types';
 
@@ -52,9 +60,17 @@ export interface ComputedProductReplenRow extends Record<string, unknown> {
   explodedRosFromBundles: number;
   dailyRos: number;
   daysCover: number | 'no sales';
+  weeksCover: number | 'no sales';
+  leadTimeDays: number;
+  leadTimeDemand: number;
+  safetyStock: number;
+  reorderPoint: number;
+  urgency: ReplenishmentUrgency;
+  explanation: ReplenishmentExplanation;
   coverStatus: CoverStatus;
   perDc: Record<string, DcCellMetrics>;
   totalSuggestedQty: number;
+  suggestedOrderValue: number;
   totalQtySending: number;
   canSendUnits: number;
   availability: AvailabilityStatus;
@@ -88,6 +104,9 @@ export interface DcSummaryCard {
 }
 
 export interface StockReplenSummary {
+  hasInventoryData: boolean;
+  hasSalesHistory: boolean;
+  canGenerateRecommendations: boolean;
   rows: ComputedProductReplenRow[];
   dcLocations: Location[];
   dcCards: DcSummaryCard[];
@@ -98,6 +117,7 @@ export interface StockReplenSummary {
   healthyCount: number;
   overstockCount: number;
   totalSuggestedUnits: number;
+  totalSuggestedOrderValue: number;
   suggestedByDc: Record<string, number>;
   fullSendUnits: number;
   partialSendUnits: number;
@@ -116,6 +136,40 @@ export function computeStockReplenCommand(
   targetChannelId?: string
 ): StockReplenSummary {
   const { settings } = state;
+
+  const hasInventoryData = state.stockSnapshots.length > 0;
+  const hasSalesHistory = state.orders.length > 0 || state.monthlySales.length > 0;
+  const canGenerateRecommendations = hasInventoryData && hasSalesHistory;
+
+  if (!canGenerateRecommendations) {
+    return {
+      hasInventoryData,
+      hasSalesHistory,
+      canGenerateRecommendations: false,
+      rows: [],
+      dcLocations: [],
+      dcCards: [],
+      monthColumns: [],
+      criticalCount: 0,
+      outOfStockAtDcCount: 0,
+      lowStockCount: 0,
+      healthyCount: 0,
+      overstockCount: 0,
+      totalSuggestedUnits: 0,
+      totalSuggestedOrderValue: 0,
+      suggestedByDc: {},
+      fullSendUnits: 0,
+      partialSendUnits: 0,
+      blockedOrLimitedCount: 0,
+      inactiveWithStockCount: 0,
+      missedSalesRiskTotal: 0,
+      ownWarehouseStockValueCost: 0,
+      channelStockValueCost: 0,
+      negativeStockCount: 0,
+      unmappedCodeCount: 0,
+      newCriticalProductIds: [],
+    };
+  }
 
   // Dynamically pick target channel (explicitly chosen, or first marketplace channel, or first channel)
   const channel =
@@ -153,7 +207,7 @@ export function computeStockReplenCommand(
   const monthSet = new Set<string>();
   state.monthlySales.forEach((m) => monthSet.add(m.month));
   const monthColumns = Array.from(monthSet).sort();
-  const latestMonth = monthColumns[monthColumns.length - 1] ?? '2026-12';
+  const latestMonth = monthColumns[monthColumns.length - 1] ?? new Date().toISOString().slice(0, 7);
 
   // Compute direct window units (latest month + recent orders) and all-time sales per product
   const directWindowUnitsMap = new Map<string, number>();
@@ -406,6 +460,33 @@ export function computeStockReplenCommand(
         ? abcBoost + (Math.max(0, 60 - numericCover) * (1 + dailyRos))
         : -numericCover;
 
+    const leadTimeDays = listing?.leadTimeDays ?? settings.defaultLeadTimeDays ?? 7;
+    const safetyStockDays = settings.safetyStockDays ?? 5;
+    const weeksCover = calculateWeeksCover(daysCover);
+    const leadTimeDemand = calculateLeadTimeDemand(dailyRos, leadTimeDays);
+    const safetyStock = calculateSafetyStock(dailyRos, safetyStockDays);
+    const reorderPoint = calculateReorderPoint(leadTimeDemand, safetyStock);
+    const urgency = getReplenishmentUrgency({
+      daysCover,
+      leadTimeDays,
+      safetyStockDays,
+      replenishTriggerDays: settings.replenishTriggerDays,
+      stockOnHand: totalChannelSoh,
+      unitsInWindow: totalWindowUnits,
+    });
+    const explanation = buildReplenishmentExplanation({
+      currentStock: totalChannelSoh,
+      averageSalesPerDay: Number(dailyRos.toFixed(2)),
+      daysCover,
+      leadTimeDays,
+      leadTimeDemand,
+      safetyStock,
+      reorderPoint,
+      targetCoverDays: settings.targetCoverDays,
+      suggestedOrder: totalSuggestedQty,
+    });
+    const suggestedOrderValue = Number((totalSuggestedQty * product.cost).toFixed(2));
+
     rows.push({
       stdCode: product.stdCode,
       externalId: listing?.externalId ?? null,
@@ -428,9 +509,17 @@ export function computeStockReplenCommand(
       explodedRosFromBundles: Number(explodedRosFromBundles.toFixed(2)),
       dailyRos: Number(dailyRos.toFixed(2)),
       daysCover,
+      weeksCover,
+      leadTimeDays,
+      leadTimeDemand,
+      safetyStock,
+      reorderPoint,
+      urgency,
+      explanation,
       coverStatus,
       perDc,
       totalSuggestedQty,
+      suggestedOrderValue,
       totalQtySending,
       canSendUnits,
       availability,
@@ -520,6 +609,9 @@ export function computeStockReplenCommand(
     .filter((id) => !prevCritSet.has(id));
 
   return {
+    hasInventoryData,
+    hasSalesHistory,
+    canGenerateRecommendations: true,
     rows,
     dcLocations,
     dcCards,
@@ -532,6 +624,9 @@ export function computeStockReplenCommand(
     healthyCount: rows.filter((r) => r.coverStatus === 'healthy').length,
     overstockCount: rows.filter((r) => r.coverStatus === 'overstock').length,
     totalSuggestedUnits: rows.reduce((s, r) => s + r.totalSuggestedQty, 0),
+    totalSuggestedOrderValue: Number(
+      rows.reduce((s, r) => s + r.suggestedOrderValue, 0).toFixed(2)
+    ),
     suggestedByDc,
     fullSendUnits: rows
       .filter((r) => r.availability === 'Full')
