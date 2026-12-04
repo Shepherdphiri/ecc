@@ -362,4 +362,211 @@ describe('generic importer engine', () => {
     expect(retRes.rowsRejected).toBe(1);
     expect(retRes.errorRows[0].sku).toBe('BAD-SKU');
   });
+
+  it('auto-detects and parses Takealot Seller Portal sales summary reports (Row 2 descriptions, DC stock, warehouse SOH, listing statuses)', () => {
+    const takealotSalesCsv = [
+      [
+        'TSIN',
+        'SKU',
+        'Takealot Barcode',
+        'Product Title',
+        'Status',
+        'Page Views',
+        'Conversion Rate',
+        'Units Sold CPT',
+        'Units Sold JHB',
+        'Units Sold DBN',
+        'Total units sold',
+        'Sales CPT (Rand)',
+        'Sales JHB (Rand)',
+        'Sales DBN (Rand)',
+        'Total sales (Rand)',
+        'In Stock CPT',
+        'In Stock JHB',
+        'In Stock DBN',
+        'Total In Stock at Takealot',
+        'SOH My Warehouse',
+        'Days since last sale',
+        'In Stock Days Cover',
+        'RRP',
+        'Current Price',
+        '% saving',
+        'Leadtime',
+      ],
+      [
+        'Takealot Product Id',
+        'Seller Product Identifier',
+        'Universal barcode of the item',
+        'Product Title',
+        'Current status of the offer',
+        'Number of product page views',
+        'Ratio between views and units',
+        'Number of units shipped CPT',
+        'Number of units shipped JHB',
+        'Number of units shipped DBN',
+        'Total units shipped',
+        'Value of units shipped CPT',
+        'Value of units shipped JHB',
+        'Value of units shipped DBN',
+        'Value of units shipped',
+        'Total number of available CPT',
+        'Total number of available JHB',
+        'Total number of available DBN',
+        'Total number of available units',
+        'Number of leadtime units',
+        'Number of days since last sale',
+        'In Stock Days Cover',
+        'Suggested retail price',
+        'Price the product is sold at',
+        '% difference between RRP',
+        'Leadtime days as reflected on Seller Portal',
+      ],
+      [
+        '49968375',
+        'SNGBK',
+        '6.12521E+11',
+        "Squat 'n Go 7-Inch",
+        'Disabled by Seller',
+        '0',
+        '0',
+        '0',
+        '0',
+        '0',
+        '0',
+        '0',
+        '0',
+        '0',
+        '0',
+        '0',
+        '0',
+        '0',
+        '0',
+        '2472',
+        'No sales in last 30 days',
+        '0',
+        '299',
+        '199',
+        '33',
+        'n/a',
+      ],
+      [
+        '49968376',
+        '9.90068E+12',
+        '6.12521E+11',
+        "Squat 'n Go 7-Inch White",
+        'Not Buyable',
+        '0',
+        '0',
+        '0',
+        '0',
+        '0',
+        '0',
+        '0',
+        '0',
+        '0',
+        '0',
+        '0',
+        '0',
+        '0',
+        '0',
+        '2023',
+        'No sales in last 30 days',
+        '0',
+        '315',
+        '225',
+        '29',
+        'n/a',
+      ],
+      [
+        '51234567',
+        '04103101461',
+        '4008496609314',
+        'Longlife AAA Blister 10',
+        'Buyable',
+        '120',
+        '5.5',
+        '4',
+        '6',
+        '0',
+        '10',
+        '200',
+        '300',
+        '0',
+        '500',
+        '12',
+        '18',
+        '3',
+        '33',
+        '150',
+        '1',
+        '22',
+        '60',
+        '50',
+        '17',
+        '3',
+      ],
+    ]
+      .map((r) => r.join(','))
+      .join('\n');
+
+    const rawRows = Papa.parse<unknown[]>(takealotSalesCsv, { dynamicTyping: false }).data as unknown[][];
+    const detected = detectHeaderRow(rawRows);
+    expect(detected.headerRow).toBe(1);
+    expect(detected.skipDescriptionRows).toBe(1);
+
+    const headers = extractHeaders(rawRows, detected.headerRow);
+    expect(detectImportModule(headers, 'takealot_sales_report_04.12.2026.csv')).toEqual({
+      module: 'sales',
+      confidence: 'high',
+    });
+
+    const mapping = autoGuessMapping(headers, null);
+    const result = runMarketplaceSalesImport({
+      rawRows,
+      headerRow: detected.headerRow,
+      skipDescriptionRows: detected.skipDescriptionRows,
+      columnMapping: mapping,
+      channel: TEST_CHANNEL,
+      brands: TEST_BRANDS,
+      categories: TEST_CATEGORIES,
+      products: [],
+      listings: [],
+      locations: [],
+      filename: 'takealot_sales_report_04.12.2026.csv',
+    });
+
+    expect(result.rowsRead).toBe(3);
+    expect(result.rowsOk).toBe(3);
+    expect(result.rowsRejected).toBe(0);
+
+    // Only the row with sales > 0 generates a SalesOrder
+    expect(result.ordersToUpsert).toHaveLength(1);
+    expect(result.ordersToUpsert[0].productId).toBe('04103101461');
+    expect(result.ordersToUpsert[0].qty).toBe(10);
+    expect(result.ordersToUpsert[0].grossSales).toBe(500);
+    expect(result.ordersToUpsert[0].orderDate).toBe('2026-12-04');
+    expect(result.ordersToUpsert[0].saleStatus).toBe('Delivered');
+
+    // All 3 rows preserve listings, TSIN, statuses, current price, RRP, and leadtime
+    expect(result.listingsToUpsert).toHaveLength(3);
+    expect(result.listingsToUpsert?.[0].status).toBe('Disabled by Seller');
+    expect(result.listingsToUpsert?.[0].externalId).toBe('49968375');
+    expect(result.listingsToUpsert?.[0].sellingPrice).toBe(199);
+    expect(result.listingsToUpsert?.[0].rrp).toBe(299);
+    expect(result.listingsToUpsert?.[0].leadTimeDays).toBe(5);
+    expect(result.listingsToUpsert?.[1].status).toBe('Not Buyable');
+    expect(result.listingsToUpsert?.[2].status).toBe('Buyable');
+    expect(result.listingsToUpsert?.[2].leadTimeDays).toBe(3);
+
+    // Dynamic DC & Warehouse discovery (CPT, JHB, DBN, MAIN-WH) + stock snapshots
+    const locCodes = (result.locationsToCreate ?? []).map((l) => l.code);
+    expect(locCodes).toContain('MAIN-WH');
+    expect(locCodes).toContain('CPT');
+    expect(locCodes).toContain('JHB');
+    expect(locCodes).toContain('DBN');
+    const jhbLoc = result.locationsToCreate?.find((l) => l.code === 'JHB');
+    expect(jhbLoc?.demandSharePct).toBe(60);
+    expect(result.stockSnapshotsToUpsert?.find((s) => s.productId === 'SNGBK' && s.locationId === 'loc-main-wh')?.onHand).toBe(2472);
+    expect(result.stockSnapshotsToUpsert?.find((s) => s.productId === '04103101461' && s.locationId === jhbLoc?.id)?.onHand).toBe(18);
+  });
 });

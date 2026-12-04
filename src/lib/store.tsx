@@ -8,6 +8,7 @@ import {
   BusinessTenant,
   Category,
   Channel,
+  ChannelListing,
   CostHistoryRecord,
   GlobalFilters,
   ImportRun,
@@ -115,6 +116,14 @@ interface WorkspaceContextValue {
     errors: ImportRun['errors'];
     ordersToUpsert: SalesOrder[];
     productsToUpsert?: Product[];
+    listingsToUpsert?: ChannelListing[];
+    locationsToCreate?: Location[];
+    stockSnapshotsToUpsert?: Array<{
+      productId: string;
+      locationId: string;
+      onHand: number;
+      snapshotDate: string;
+    }>;
     suggestedBrands: string[];
     detectedCategories: string[];
     unmatchedIds: Array<{ channelSku: string; externalId: string | null; productTitle: string }>;
@@ -458,12 +467,78 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         orderMap.set(`${incoming.orderId}::${incoming.productId}::${incoming.channelId}`, incoming);
       }
 
-      // Bootstrap any new valid SKUs discovered in sales uploads
+      // Bootstrap or enrich SKUs discovered in sales uploads
       const prodMap = new Map<string, Product>();
       prev.products.forEach((p) => prodMap.set(p.stdCode, p));
       (payload.productsToUpsert ?? []).forEach((np) => {
-        if (!prodMap.has(np.stdCode)) {
+        const existing = prodMap.get(np.stdCode);
+        if (!existing) {
           prodMap.set(np.stdCode, np);
+        } else {
+          prodMap.set(np.stdCode, {
+            ...existing,
+            title: existing.title === existing.stdCode && np.title ? np.title : existing.title,
+            barcode: np.barcode || existing.barcode || null,
+            rrpIncVat: np.rrpIncVat > 0 ? np.rrpIncVat : existing.rrpIncVat,
+            status: np.status || existing.status,
+          });
+        }
+      });
+
+      // Upsert channel listings (TSIN, Buyable/Not Buyable status, Current Price, RRP, Leadtime)
+      const listingMap = new Map<string, ChannelListing>();
+      prev.listings.forEach((l) => listingMap.set(`${l.channelId}::${l.productId}`, l));
+      (payload.listingsToUpsert ?? []).forEach((nl) => {
+        const key = `${nl.channelId}::${nl.productId}`;
+        const existing = listingMap.get(key);
+        listingMap.set(
+          key,
+          existing
+            ? {
+                ...existing,
+                channelSku: nl.channelSku || existing.channelSku,
+                externalId: nl.externalId ?? existing.externalId,
+                status: nl.status || existing.status,
+                sellingPrice: nl.sellingPrice > 0 ? nl.sellingPrice : existing.sellingPrice,
+                rrp: nl.rrp ?? existing.rrp,
+                leadTimeDays: nl.leadTimeDays ?? existing.leadTimeDays,
+              }
+            : nl
+        );
+      });
+
+      // Add dynamically discovered DCs / warehouses
+      const locMap = new Map<string, Location>();
+      prev.locations.forEach((l) => locMap.set(l.id, l));
+      (payload.locationsToCreate ?? []).forEach((loc) => {
+        if (!locMap.has(loc.id)) {
+          locMap.set(loc.id, loc);
+        }
+      });
+
+      // Upsert regional DC and warehouse stock snapshots when included in sales reports
+      const snapMap = new Map<string, StockSnapshot>();
+      prev.stockSnapshots.forEach((s) => snapMap.set(`${s.productId}::${s.locationId}`, s));
+      (payload.stockSnapshotsToUpsert ?? []).forEach((patch) => {
+        const key = `${patch.productId}::${patch.locationId}`;
+        const existing = snapMap.get(key);
+        if (existing) {
+          snapMap.set(key, {
+            ...existing,
+            onHand: patch.onHand,
+            snapshotDate: patch.snapshotDate,
+          });
+        } else {
+          snapMap.set(key, {
+            id: `stk-${patch.productId}-${patch.locationId}-${Date.now()}`,
+            productId: patch.productId,
+            locationId: patch.locationId,
+            onHand: patch.onHand,
+            committed: 0,
+            onOrder: 0,
+            inbound: 0,
+            snapshotDate: patch.snapshotDate,
+          });
         }
       });
 
@@ -530,20 +605,33 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         createdAt: nowIso,
       };
 
+      const hasStockPatches = (payload.stockSnapshotsToUpsert?.length ?? 0) > 0;
+      const hasListings = (payload.listingsToUpsert?.length ?? 0) > 0;
+
       return {
         ...prev,
         products: Array.from(prodMap.values()),
+        listings: Array.from(listingMap.values()),
+        locations: Array.from(locMap.values()),
+        stockSnapshots: Array.from(snapMap.values()),
         orders: Array.from(orderMap.values()),
         brands: [...prev.brands, ...newSuggestedBrands],
         categories: [...prev.categories, ...newCategories],
         unmatchedChannelIds: [...prev.unmatchedChannelIds, ...newUnmatched],
         importRuns: [newRun, ...prev.importRuns],
         auditLogs: [audit, ...(prev.auditLogs ?? [])],
-        sourceFreshness: prev.sourceFreshness.map((sf) =>
-          sf.sourceKey === 'Sales_History'
-            ? { ...sf, lastUpdated: nowIso, rowCount: orderMap.size }
-            : sf
-        ),
+        sourceFreshness: prev.sourceFreshness.map((sf) => {
+          if (sf.sourceKey === 'Sales_History') {
+            return { ...sf, lastUpdated: nowIso, rowCount: orderMap.size };
+          }
+          if (hasStockPatches && (sf.sourceKey === 'SOH' || sf.sourceKey === 'Retail_SOH')) {
+            return { ...sf, lastUpdated: nowIso, rowCount: snapMap.size };
+          }
+          if (hasListings && sf.sourceKey === 'Offers') {
+            return { ...sf, lastUpdated: nowIso, rowCount: listingMap.size };
+          }
+          return sf;
+        }),
       };
     });
     pushToast({

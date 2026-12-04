@@ -29,23 +29,26 @@ export interface ParsedSheetData {
 }
 
 export const MARKETPLACE_SALES_FIELDS = [
-  { key: 'orderDate', label: 'Order Date', required: true },
-  { key: 'saleStatus', label: 'Sale Status', required: false },
-  { key: 'orderId', label: 'Order ID', required: false },
+  { key: 'orderDate', label: 'Order Date (Optional for Summary)', required: false },
+  { key: 'saleStatus', label: 'Sale / Listing Status', required: false },
+  { key: 'orderId', label: 'Order ID (Optional for Summary)', required: false },
   { key: 'productTitle', label: 'Product Title', required: false },
   { key: 'channelSku', label: 'Channel SKU / Item No.', required: true },
   { key: 'externalId', label: 'Channel ID (TSIN / ASIN / Offer)', required: false },
   { key: 'brandName', label: 'Brand Name', required: false },
   { key: 'categoryName', label: 'Category', required: false },
   { key: 'barcode', label: 'Barcode', required: false },
-  { key: 'qty', label: 'Quantity', required: true },
-  { key: 'grossSales', label: 'Gross Sales (Inc VAT)', required: true },
+  { key: 'qty', label: 'Quantity / Total Units Sold', required: true },
+  { key: 'grossSales', label: 'Gross / Total Sales (Inc VAT)', required: true },
+  { key: 'sellingPrice', label: 'Current / Selling Price', required: false },
+  { key: 'rrp', label: 'RRP', required: false },
+  { key: 'leadTimeDays', label: 'Leadtime (Days)', required: false },
   { key: 'commissionFee', label: 'Commission Fee', required: false },
   { key: 'fulfilmentFee', label: 'Fulfilment / Courier Fee', required: false },
   { key: 'otherFees', label: 'Other Fees', required: false },
   { key: 'netSales', label: 'Net Sales', required: false },
   { key: 'promoName', label: 'Promotion Name', required: false },
-  { key: 'stockOnHand', label: 'Stock Snapshot (Optional)', required: false },
+  { key: 'stockOnHand', label: 'Warehouse SOH (Optional)', required: false },
 ] as const;
 
 export const SOH_FIELDS = [
@@ -268,7 +271,7 @@ export function detectHeaderRow(rawRows: unknown[][]): {
     const noteSignals = nextTexts.filter(
       (t) =>
         t.length > 35 ||
-        /^(note|description|e\.g\.|required|optional|format|do not)/i.test(t)
+        /^(note|description|e\.g\.|required|optional|format|do not|takealot|seller|universal|current status|number of|ratio between|value of|total number|suggested retail|price the|leadtime days|% difference)/i.test(t)
     );
     if (noteSignals.length >= 2) {
       skipDescriptionRows = 1;
@@ -347,18 +350,21 @@ export function autoGuessMapping(
     orderDate: [/order\s*date/i, /^date$/i, /sale\s*date/i, /transaction\s*date/i],
     saleStatus: [/sale\s*status/i, /^status$/i, /order\s*status/i],
     orderId: [/order\s*id/i, /order\s*#/i, /order\s*number/i, /invoice/i, /reference/i],
-    externalId: [/tsin/i, /asin/i, /fsn/i, /channel\s*id/i, /external\s*id/i, /offer\s*id/i],
+    externalId: [/^tsin$/i, /tsin/i, /asin/i, /fsn/i, /channel\s*id/i, /external\s*id/i, /offer\s*id/i],
     brandName: [/^brand$/i, /brand\s*name/i, /manufacturer/i],
     categoryName: [/category/i, /department/i, /group/i],
-    barcode: [/bar\s*code/i, /ean/i, /gtin/i, /upc/i],
-    qty: [/^qty$/i, /quantity/i, /units\s*sold/i, /^units$/i],
-    grossSales: [/gross\s*sales/i, /gross/i, /total\s*sales/i, /revenue/i, /sales\s*value/i, /^total$/i, /^amount$/i],
+    barcode: [/takealot\s*barcode/i, /bar\s*code/i, /barcode/i, /ean/i, /gtin/i, /upc/i],
+    qty: [/total\s*units\s*sold/i, /^qty$/i, /quantity/i, /units\s*sold/i, /^units$/i],
+    grossSales: [/total\s*sales/i, /gross\s*sales/i, /gross/i, /revenue/i, /sales\s*\(?rand\)?/i, /sales\s*value/i, /^total$/i, /^amount$/i],
+    sellingPrice: [/current\s*price/i, /selling\s*price/i, /^price$/i],
+    rrp: [/\brrp\b/i, /suggested\s*retail/i],
+    leadTimeDays: [/lead\s*time/i, /leadtime/i],
     commissionFee: [/commission/i, /referral\s*fee/i],
     fulfilmentFee: [/fulfilment/i, /fulfillment/i, /courier/i, /shipping\s*fee/i],
     otherFees: [/other\s*fee/i, /admin\s*fee/i],
     netSales: [/net\s*sales/i, /payout/i, /^net$/i],
     promoName: [/promo/i, /campaign/i],
-    stockOnHand: [/in\s*stock/i, /stock\s*on\s*hand/i, /on\s*hand/i, /\bsoh\b/i, /^stock$/i],
+    stockOnHand: [/soh\s*my\s*warehouse/i, /my\s*warehouse/i, /total\s*in\s*stock/i, /in\s*stock/i, /stock\s*on\s*hand/i, /on\s*hand/i, /\bsoh\b/i, /^stock$/i],
   });
 }
 
@@ -483,14 +489,18 @@ export function detectImportModule(
   if (/\breturn|\brrn\b|credit\s*note|rma/.test(fn) || (/reason/.test(joined) && /return|rrn/.test(joined))) {
     return { module: 'returns', confidence: 'high' };
   }
-  if (/cost\s*hist|landed\s*cost|supplier\s*cost/.test(fn) || (/cost/.test(joined) && !/in\s*stock|on\s*hand|soh|gross\s*sales/.test(joined))) {
+  if (/cost\s*hist|landed\s*cost|supplier\s*cost/.test(fn) || (/cost/.test(joined) && !/in\s*stock|on\s*hand|soh|gross\s*sales|units\s*sold|total\s*sales/.test(joined))) {
     return { module: 'cost', confidence: 'high' };
+  }
+  if (
+    /sales|orders|settlement|takealot|amazon|makro|leroy/.test(fn) ||
+    /total\s*units\s*sold|total\s*sales|units\s*sold|gross\s*sales/.test(joined) ||
+    (/order/.test(joined) && /gross|sales|qty|units/.test(joined))
+  ) {
+    return { module: 'sales', confidence: 'high' };
   }
   if (/\bsoh\b|stock\s*on\s*hand|inventory/.test(fn) || /in\s*stock|stock\s*on\s*hand|\bsoh\b|on\s*hand/.test(joined)) {
     return { module: 'soh', confidence: 'high' };
-  }
-  if (/sales|orders|settlement|takealot|amazon|makro|leroy/.test(fn) || (/order/.test(joined) && /gross|sales|qty|units/.test(joined))) {
-    return { module: 'sales', confidence: 'high' };
   }
 
   // Fallback heuristic by header scores
@@ -641,6 +651,14 @@ export interface ImporterDryRunResult {
   warnings: ImportWarning[];
   ordersToUpsert: SalesOrder[];
   productsToUpsert: Product[];
+  listingsToUpsert?: ChannelListing[];
+  locationsToCreate?: Location[];
+  stockSnapshotsToUpsert?: Array<{
+    productId: string;
+    locationId: string;
+    onHand: number;
+    snapshotDate: string;
+  }>;
   suggestedBrands: string[];
   detectedCategories: string[];
   unmatchedIds: Array<{
@@ -676,6 +694,8 @@ export function runMarketplaceSalesImport(params: {
   categories: Category[];
   products: Product[];
   listings: ChannelListing[];
+  locations?: Location[];
+  filename?: string;
 }): ImporterDryRunResult {
   const {
     rawRows,
@@ -686,6 +706,8 @@ export function runMarketplaceSalesImport(params: {
     brands,
     products,
     listings,
+    locations = [],
+    filename,
   } = params;
 
   const headers = extractHeaders(rawRows, headerRow);
@@ -695,11 +717,44 @@ export function runMarketplaceSalesImport(params: {
     return headers.indexOf(mapped);
   };
 
+  const hasOrderDateCol = colIndex('orderDate') >= 0;
   const hasOrderIdCol = colIndex('orderId') >= 0;
+  const isSummaryReport = !hasOrderDateCol;
+  const fallbackReportDate =
+    (filename ? extractDateFromFilename(filename) : null) ?? new Date().toISOString().slice(0, 10);
+
+  // Dynamically discover regional/DC "In Stock <DC>" and "Units Sold <DC>" columns without hardcoding DC names
+  const dcStockCols: Array<{ dcCode: string; colIdx: number }> = [];
+  const dcUnitsCols: Array<{ dcCode: string; colIdx: number }> = [];
+  let ownWarehouseSohIdx = -1;
+
+  headers.forEach((hdr, idx) => {
+    const trimmed = hdr.trim();
+    if (/soh\s*my\s*warehouse|my\s*warehouse|warehouse\s*soh/i.test(trimmed)) {
+      ownWarehouseSohIdx = idx;
+      return;
+    }
+    const stockMatch = trimmed.match(/^in\s*stock\s+([a-z0-9_-]{2,15})$/i);
+    if (stockMatch) {
+      const code = stockMatch[1].toUpperCase();
+      if (code !== 'DAYS' && code !== 'TOTAL' && code !== 'AT') {
+        dcStockCols.push({ dcCode: code, colIdx: idx });
+      }
+      return;
+    }
+    const unitsMatch = trimmed.match(/^units\s*sold\s+([a-z0-9_-]{2,15})$/i);
+    if (unitsMatch) {
+      dcUnitsCols.push({ dcCode: unitsMatch[1].toUpperCase(), colIdx: idx });
+    }
+  });
+
   const dataStartIndex = headerRow - 1 + 1 + skipDescriptionRows;
   const warnings: ImportWarning[] = [];
   const ordersToUpsert: SalesOrder[] = [];
   const productsToUpsertMap = new Map<string, Product>();
+  const listingsToUpsertMap = new Map<string, ChannelListing>();
+  const stockPatchesRaw: Array<{ productId: string; locKey: string; isWh: boolean; onHand: number }> = [];
+  const dcSalesTotals = new Map<string, number>();
   const suggestedBrandSet = new Set<string>();
   const detectedCategorySet = new Set<string>();
   const unmatchedMap = new Map<
@@ -741,7 +796,7 @@ export function runMarketplaceSalesImport(params: {
     };
 
     const rawDate = getCell('orderDate');
-    const parsedDate = parseSpreadsheetDate(rawDate);
+    const parsedDate = hasOrderDateCol ? parseSpreadsheetDate(rawDate) : fallbackReportDate;
     const statusCell = cleanCellString(getCell('saleStatus'));
     const orderIdCell = cleanSkuOrBarcode(getCell('orderId'));
     const skuCell = cleanSkuOrBarcode(getCell('channelSku'));
@@ -752,6 +807,9 @@ export function runMarketplaceSalesImport(params: {
     const barcodeCell = cleanSkuOrBarcode(getCell('barcode'));
     const qtyCell = cleanNumber(getCell('qty'));
     const grossCell = cleanNumber(getCell('grossSales'));
+    const sellingPriceCell = cleanNumber(getCell('sellingPrice'));
+    const rrpCell = cleanNumber(getCell('rrp'));
+    const leadTimeCell = cleanNumber(getCell('leadTimeDays'));
     const commCell = cleanNumber(getCell('commissionFee'));
     const fulfCell = cleanNumber(getCell('fulfilmentFee'));
     const otherCell = cleanNumber(getCell('otherFees'));
@@ -821,14 +879,26 @@ export function runMarketplaceSalesImport(params: {
 
     const skuStr = skuCell.value ?? extIdCell.value ?? '';
     const effectiveOrderId =
-      orderIdCell.value ?? (!hasOrderIdCol && skuStr ? `AUTO-R${rowNumber}-${skuStr}` : null);
+      orderIdCell.value ??
+      (!hasOrderIdCol && skuStr ? `AUTO-R${rowNumber}-${skuStr}` : null);
+
+    const effectiveQty =
+      qtyCell.value !== null ? qtyCell.value : isSummaryReport ? 0 : null;
+    const effectiveGross =
+      grossCell.value !== null
+        ? grossCell.value
+        : isSummaryReport
+        ? effectiveQty && sellingPriceCell.value
+          ? Number((effectiveQty * sellingPriceCell.value).toFixed(2))
+          : 0
+        : null;
 
     const errorsForRow: string[] = [];
-    if (!parsedDate) errorsForRow.push('Invalid or missing Order Date');
-    if (!effectiveOrderId) errorsForRow.push('Missing Order ID');
+    if (hasOrderDateCol && !parsedDate) errorsForRow.push('Invalid or missing Order Date');
+    if (hasOrderIdCol && !effectiveOrderId) errorsForRow.push('Missing Order ID');
     if (!skuCell.value && !extIdCell.value) errorsForRow.push('Missing Channel SKU and Channel ID');
-    if (qtyCell.value === null || qtyCell.invalid) errorsForRow.push('Invalid or missing Qty');
-    if (grossCell.value === null || grossCell.invalid) errorsForRow.push('Invalid or missing Gross Sales');
+    if (effectiveQty === null || qtyCell.invalid) errorsForRow.push('Invalid or missing Qty');
+    if (effectiveGross === null || grossCell.invalid) errorsForRow.push('Invalid or missing Gross Sales');
 
     if (errorsForRow.length > 0) {
       rowsRejected++;
@@ -846,8 +916,8 @@ export function runMarketplaceSalesImport(params: {
         brandResolved: resolvedBrandName,
         brandIsSuggested,
         categoryName: effectiveCategory,
-        qty: qtyCell.value ?? 0,
-        grossSales: grossCell.value ?? 0,
+        qty: effectiveQty ?? 0,
+        grossSales: effectiveGross ?? 0,
         netSales: 0,
         saleStatus: statusCell.value ?? 'Unknown',
         valid: false,
@@ -865,7 +935,7 @@ export function runMarketplaceSalesImport(params: {
       products.find((p) => p.stdCode === skuStr) ??
       (listingMatch ? products.find((p) => p.stdCode === listingMatch.productId) : undefined);
 
-    if (!productMatch && !listingMatch) {
+    if (!isSummaryReport && !productMatch && !listingMatch) {
       const key = `${channel.id}:${skuStr}:${extIdCell.value ?? ''}`;
       if (!unmatchedMap.has(key)) {
         unmatchedMap.set(key, {
@@ -884,54 +954,115 @@ export function runMarketplaceSalesImport(params: {
       rowNotes.push('Unmatched ID');
     }
 
+    const qtyNum = Math.round(effectiveQty!);
+    const grossNum = effectiveGross!;
     const fees: Record<string, number> = {
-      commission: commCell.value ?? Number(((grossCell.value! * channel.commissionPct) / 100).toFixed(2)),
-      fulfilment: fulfCell.value ?? (channel.feeModel.fulfilmentFeePerUnit * qtyCell.value!),
+      commission: commCell.value ?? Number(((grossNum * channel.commissionPct) / 100).toFixed(2)),
+      fulfilment: fulfCell.value ?? (channel.feeModel.fulfilmentFeePerUnit * qtyNum),
       other: otherCell.value ?? 0,
     };
 
     const computedNet =
       netCell.value !== null
         ? netCell.value
-        : calculateNetSales(grossCell.value!, fees);
+        : calculateNetSales(grossNum, fees);
 
     const productId = productMatch ? productMatch.stdCode : skuStr;
 
-    if (!productMatch && skuStr && !productsToUpsertMap.has(skuStr)) {
-      const unitSellingPrice =
-        qtyCell.value && qtyCell.value > 0
-          ? Number((grossCell.value! / qtyCell.value).toFixed(2))
-          : 0;
+    const unitSellingPrice =
+      sellingPriceCell.value !== null && sellingPriceCell.value > 0
+        ? Number(sellingPriceCell.value.toFixed(2))
+        : qtyNum > 0
+        ? Number((grossNum / qtyNum).toFixed(2))
+        : rrpCell.value ?? 0;
+    const rrpValue =
+      rrpCell.value !== null && rrpCell.value > 0 ? Number(rrpCell.value.toFixed(2)) : unitSellingPrice;
+
+    if (skuStr && !productsToUpsertMap.has(skuStr)) {
       productsToUpsertMap.set(skuStr, {
         stdCode: skuStr,
-        title: titleCell.value ?? skuStr,
-        brandId: '',
-        categoryId: '',
-        status: 'Active',
-        cost: 0,
-        rrpIncVat: unitSellingPrice,
-        packSize: 1,
-        barcode: barcodeCell.value,
-        attributes: {},
+        title: titleCell.value ?? productMatch?.title ?? skuStr,
+        brandId: productMatch?.brandId ?? '',
+        categoryId: productMatch?.categoryId ?? '',
+        status: statusCell.value ?? productMatch?.status ?? 'Active',
+        cost: productMatch?.cost ?? 0,
+        rrpIncVat: rrpValue || productMatch?.rrpIncVat || 0,
+        packSize: productMatch?.packSize ?? 1,
+        barcode: barcodeCell.value ?? productMatch?.barcode ?? null,
+        attributes: productMatch?.attributes ?? {},
       });
     }
 
-    rowsOk++;
-    ordersToUpsert.push({
-      id: `ord-${channel.code.toLowerCase()}-${effectiveOrderId}-${productId}`,
-      orderId: effectiveOrderId!,
-      orderDate: parsedDate!,
-      channelId: channel.id,
-      productId,
-      qty: Math.round(qtyCell.value!),
-      grossSales: grossCell.value!,
-      promoName: promoCell.value,
-      fees,
-      netSales: computedNet,
-      saleStatus: statusCell.value ?? 'Delivered',
-      fulfilmentLocationId: null,
-      customerLocationId: null,
+    // Upsert ChannelListing when channel ID, selling price, or listing status is present
+    if (extIdCell.value || sellingPriceCell.value !== null || isSummaryReport) {
+      listingsToUpsertMap.set(`${channel.id}::${productId}`, {
+        id: listingMatch?.id ?? `lst-${channel.code.toLowerCase()}-${productId}`,
+        productId,
+        channelId: channel.id,
+        channelSku: skuStr,
+        externalId: extIdCell.value ?? listingMatch?.externalId ?? null,
+        status: statusCell.value ?? listingMatch?.status ?? 'Active',
+        sellingPrice: unitSellingPrice || listingMatch?.sellingPrice || 0,
+        rrp: rrpCell.value ?? listingMatch?.rrp ?? null,
+        leadTimeDays:
+          leadTimeCell.value !== null && leadTimeCell.value >= 0
+            ? Math.round(leadTimeCell.value)
+            : listingMatch?.leadTimeDays ?? 5,
+        listingQuality: listingMatch?.listingQuality ?? null,
+        disabledReason: null,
+      });
+    }
+
+    // Extract regional DC stock and Own Warehouse SOH when present in summary report
+    dcStockCols.forEach(({ dcCode, colIdx }) => {
+      const dcStock = cleanNumber(row[colIdx]);
+      if (dcStock.value !== null && !dcStock.invalid) {
+        stockPatchesRaw.push({
+          productId,
+          locKey: dcCode,
+          isWh: false,
+          onHand: Math.round(dcStock.value),
+        });
+      }
     });
+    dcUnitsCols.forEach(({ dcCode, colIdx }) => {
+      const dcUnits = cleanNumber(row[colIdx]);
+      if (dcUnits.value !== null && dcUnits.value > 0) {
+        dcSalesTotals.set(dcCode, (dcSalesTotals.get(dcCode) ?? 0) + dcUnits.value);
+      }
+    });
+    if (ownWarehouseSohIdx >= 0) {
+      const whStock = cleanNumber(row[ownWarehouseSohIdx]);
+      if (whStock.value !== null && !whStock.invalid) {
+        stockPatchesRaw.push({
+          productId,
+          locKey: 'MAIN-WH',
+          isWh: true,
+          onHand: Math.round(whStock.value),
+        });
+      }
+    }
+
+    rowsOk++;
+
+    // For summary reports, emit SalesOrder records when units or revenue > 0 (keeps 0-sales items in catalog/stock without polluting sales transactions)
+    if (!isSummaryReport || qtyNum > 0 || grossNum > 0) {
+      ordersToUpsert.push({
+        id: `ord-${channel.code.toLowerCase()}-${effectiveOrderId}-${productId}`,
+        orderId: effectiveOrderId!,
+        orderDate: parsedDate!,
+        channelId: channel.id,
+        productId,
+        qty: qtyNum,
+        grossSales: grossNum,
+        promoName: promoCell.value,
+        fees,
+        netSales: computedNet,
+        saleStatus: isSummaryReport ? 'Delivered' : statusCell.value ?? 'Delivered',
+        fulfilmentLocationId: null,
+        customerLocationId: null,
+      });
+    }
 
     previewRows.push({
       rowNumber,
@@ -942,14 +1073,80 @@ export function runMarketplaceSalesImport(params: {
       brandResolved: resolvedBrandName,
       brandIsSuggested,
       categoryName: effectiveCategory,
-      qty: Math.round(qtyCell.value!),
-      grossSales: grossCell.value!,
+      qty: qtyNum,
+      grossSales: grossNum,
       netSales: computedNet,
       saleStatus: statusCell.value ?? 'Delivered',
       valid: true,
       notes: rowNotes,
     });
   }
+
+  // Build dynamic Location objects & stock snapshot patches for any discovered DCs / Warehouse SOH
+  const locationsToCreateMap = new Map<string, Location>();
+  const resolvedLocId = new Map<string, string>();
+  const defaultWh = locations.find((l) => l.active && l.type === 'own-warehouse');
+  const totalDcSales = Array.from(dcSalesTotals.values()).reduce((a, b) => a + b, 0);
+
+  if (ownWarehouseSohIdx >= 0) {
+    if (defaultWh) {
+      resolvedLocId.set('WH:MAIN-WH', defaultWh.id);
+    } else {
+      const whLoc: Location = {
+        id: 'loc-main-wh',
+        code: 'MAIN-WH',
+        name: 'My Warehouse',
+        type: 'own-warehouse',
+        parentChannelId: null,
+        demandSharePct: 0,
+        active: true,
+      };
+      locationsToCreateMap.set(whLoc.id, whLoc);
+      resolvedLocId.set('WH:MAIN-WH', whLoc.id);
+    }
+  }
+
+  dcStockCols.forEach(({ dcCode }) => {
+    const existingDc = locations.find(
+      (l) =>
+        l.type !== 'own-warehouse' &&
+        l.code.toUpperCase() === dcCode &&
+        (l.parentChannelId === channel.id || l.parentChannelId === null)
+    );
+    if (existingDc) {
+      resolvedLocId.set(`DC:${dcCode}`, existingDc.id);
+    } else {
+      const dcUnits = dcSalesTotals.get(dcCode) ?? 0;
+      const demandSharePct =
+        totalDcSales > 0
+          ? Math.round((dcUnits / totalDcSales) * 100)
+          : Math.round(100 / Math.max(1, dcStockCols.length));
+      const dcLoc: Location = {
+        id: `loc-${channel.code.toLowerCase()}-${dcCode.toLowerCase()}`,
+        code: dcCode,
+        name: `${channel.name} ${dcCode}`,
+        type: 'channel-DC',
+        parentChannelId: channel.id,
+        demandSharePct,
+        active: true,
+      };
+      locationsToCreateMap.set(dcLoc.id, dcLoc);
+      resolvedLocId.set(`DC:${dcCode}`, dcLoc.id);
+    }
+  });
+
+  const stockSnapshotsToUpsert = stockPatchesRaw
+    .map((p) => {
+      const locId = resolvedLocId.get(p.isWh ? `WH:${p.locKey}` : `DC:${p.locKey}`);
+      if (!locId) return null;
+      return {
+        productId: p.productId,
+        locationId: locId,
+        onHand: p.onHand,
+        snapshotDate: fallbackReportDate,
+      };
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null);
 
   return {
     rowsRead,
@@ -958,6 +1155,9 @@ export function runMarketplaceSalesImport(params: {
     warnings,
     ordersToUpsert,
     productsToUpsert: Array.from(productsToUpsertMap.values()),
+    listingsToUpsert: Array.from(listingsToUpsertMap.values()),
+    locationsToCreate: Array.from(locationsToCreateMap.values()),
+    stockSnapshotsToUpsert,
     suggestedBrands: Array.from(suggestedBrandSet),
     detectedCategories: Array.from(detectedCategorySet),
     unmatchedIds: Array.from(unmatchedMap.values()),

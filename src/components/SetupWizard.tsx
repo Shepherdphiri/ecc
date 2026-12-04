@@ -181,17 +181,18 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
     setNewWhCode('');
   };
 
-  const ensureDefaultChannel = (filename: string): Channel => {
+  const ensureDefaultChannel = (filename: string, headers: string[] = []): Channel => {
     if (activeChannel) return activeChannel;
     const baseName = filename.replace(/\.[^/.]+$/, '').replace(/[^a-zA-Z0-9 ]/g, ' ').trim();
     const shortName = baseName.slice(0, 24) || 'Primary Channel';
     const chId = `ch-${Date.now()}`;
+    const hasTsin = headers.some((h) => /^tsin$/i.test(h.trim()));
     const ch: Channel = {
       id: chId,
       code: (shortName.replace(/[^A-Za-z0-9]/g, '').slice(0, 8) || 'MAIN').toUpperCase(),
       name: shortName,
       type: 'marketplace',
-      idFieldName: 'SKU',
+      idFieldName: hasTsin ? 'TSIN' : 'SKU',
       commissionPct: 0,
       feeModel: {
         fulfilmentFeePerUnit: 0,
@@ -258,8 +259,8 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
 
   const handleSalesFile = async (file: File) => {
     try {
-      const ch = activeChannel ?? ensureDefaultChannel(file.name);
       const parsed = await parseSpreadsheetFile(file);
+      const ch = activeChannel ?? ensureDefaultChannel(file.name, parsed.headers);
       const mapping = autoGuessMapping(parsed.headers, null);
       const res = runMarketplaceSalesImport({
         rawRows: parsed.rawRows,
@@ -271,6 +272,8 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
         categories: state.categories,
         products: state.products,
         listings: state.listings,
+        locations: state.locations,
+        filename: file.name,
       });
       if (autoProceed && res.rowsOk > 0) {
         commitSalesImport({
@@ -283,6 +286,9 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
           errors: res.warnings,
           ordersToUpsert: res.ordersToUpsert,
           productsToUpsert: res.productsToUpsert,
+          listingsToUpsert: res.listingsToUpsert,
+          locationsToCreate: res.locationsToCreate,
+          stockSnapshotsToUpsert: res.stockSnapshotsToUpsert,
           suggestedBrands: res.suggestedBrands,
           detectedCategories: res.detectedCategories,
           unmatchedIds: res.unmatchedIds,
@@ -880,6 +886,9 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
                       errors: salesPreview.res.warnings,
                       ordersToUpsert: salesPreview.res.ordersToUpsert,
                       productsToUpsert: salesPreview.res.productsToUpsert,
+                      listingsToUpsert: salesPreview.res.listingsToUpsert,
+                      locationsToCreate: salesPreview.res.locationsToCreate,
+                      stockSnapshotsToUpsert: salesPreview.res.stockSnapshotsToUpsert,
                       suggestedBrands: salesPreview.res.suggestedBrands,
                       detectedCategories: salesPreview.res.detectedCategories,
                       unmatchedIds: salesPreview.res.unmatchedIds,

@@ -164,17 +164,18 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
     }
   };
 
-  const ensureSalesChannel = (filename: string): Channel => {
+  const ensureSalesChannel = (filename: string, headers: string[] = []): Channel => {
     if (activeChannel) return activeChannel;
     const baseName = filename.replace(/\.[^/.]+$/, '').replace(/[^a-zA-Z0-9 ]/g, ' ').trim();
     const shortName = baseName.slice(0, 24) || 'Primary Channel';
     const chId = `ch-${Date.now()}`;
+    const hasTsin = headers.some((h) => /^tsin$/i.test(h.trim()));
     const newCh: Channel = {
       id: chId,
       code: (shortName.replace(/[^A-Za-z0-9]/g, '').slice(0, 8) || 'MAIN').toUpperCase(),
       name: shortName,
       type: 'marketplace',
-      idFieldName: 'SKU',
+      idFieldName: hasTsin ? 'TSIN' : 'SKU',
       commissionPct: 0,
       feeModel: {
         fulfilmentFeePerUnit: 0,
@@ -200,7 +201,7 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
     channelOverride?: Channel
   ) => {
     if (mod === 'sales') {
-      const ch = channelOverride ?? activeChannel ?? ensureSalesChannel(parsed.filename);
+      const ch = channelOverride ?? activeChannel ?? ensureSalesChannel(parsed.filename, parsed.headers);
       const res = runMarketplaceSalesImport({
         rawRows: parsed.rawRows,
         headerRow: hdrRow,
@@ -211,6 +212,8 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
         categories: state.categories,
         products: state.products,
         listings: state.listings,
+        locations: state.locations,
+        filename: parsed.filename,
       });
       return { mod, res, channel: ch } as const;
     }
@@ -341,6 +344,9 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
             errors: res.warnings,
             ordersToUpsert: res.ordersToUpsert,
             productsToUpsert: res.productsToUpsert,
+            listingsToUpsert: res.listingsToUpsert,
+            locationsToCreate: res.locationsToCreate,
+            stockSnapshotsToUpsert: res.stockSnapshotsToUpsert,
             suggestedBrands: res.suggestedBrands,
             detectedCategories: res.detectedCategories,
             unmatchedIds: res.unmatchedIds,
@@ -504,7 +510,7 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
     clearPreviews();
 
     if (uploadModule === 'sales') {
-      const ch = activeChannel ?? ensureSalesChannel(parsedFile.filename);
+      const ch = activeChannel ?? ensureSalesChannel(parsedFile.filename, parsedFile.headers);
       const result = runMarketplaceSalesImport({
         rawRows: parsedFile.rawRows,
         headerRow,
@@ -515,6 +521,8 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
         categories: state.categories,
         products: state.products,
         listings: state.listings,
+        locations: state.locations,
+        filename: parsedFile.filename,
       });
       setSalesDryRun(result);
       pushToast({
@@ -586,7 +594,7 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
     if (!parsedFile) return;
 
     if (uploadModule === 'sales' && salesDryRun) {
-      const ch = activeChannel ?? ensureSalesChannel(parsedFile.filename);
+      const ch = activeChannel ?? ensureSalesChannel(parsedFile.filename, parsedFile.headers);
       commitSalesImport({
         filename: parsedFile.filename,
         templateId: selectedTemplateId || null,
@@ -597,6 +605,9 @@ export const DataImportsView: React.FC<DataImportsViewProps> = ({ initialModule 
         errors: salesDryRun.warnings,
         ordersToUpsert: salesDryRun.ordersToUpsert,
         productsToUpsert: salesDryRun.productsToUpsert,
+        listingsToUpsert: salesDryRun.listingsToUpsert,
+        locationsToCreate: salesDryRun.locationsToCreate,
+        stockSnapshotsToUpsert: salesDryRun.stockSnapshotsToUpsert,
         suggestedBrands: salesDryRun.suggestedBrands,
         detectedCategories: salesDryRun.detectedCategories,
         unmatchedIds: salesDryRun.unmatchedIds,
